@@ -81,6 +81,24 @@ static inline void sfence_vma(void)
     __asm__ volatile("sfence.vma zero, zero");
 }
 
+/* S-mode interrupt enable state (sstatus.SIE). */
+static inline int intr_get(void)
+{
+    uint64_t x;
+    __asm__ volatile("csrr %0, sstatus" : "=r"(x));
+    return (x & (1UL << 1)) != 0;
+}
+
+static inline void intr_on(void)
+{
+    __asm__ volatile("csrs sstatus, %0" : : "r"(1UL << 1));
+}
+
+static inline void intr_off(void)
+{
+    __asm__ volatile("csrc sstatus, %0" : : "r"(1UL << 1));
+}
+
 /* sstatus / sie bits */
 #define SSTATUS_SIE (1UL << 1) /* S-mode global interrupt enable */
 #define SIE_STIE    (1UL << 5) /* S-mode timer interrupt enable */

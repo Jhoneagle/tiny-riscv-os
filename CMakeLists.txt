@@ -5,12 +5,14 @@ project(tiny-riscv-os LANGUAGES C ASM)
 add_executable(kernel.elf
     src/entry.S
     src/trap.S
+    src/swtch.S
     src/uart.c
     src/printf.c
     src/sbi.c
     src/trap.c
     src/kalloc.c
     src/vm.c
+    src/proc.c
     src/main.c
 )
 

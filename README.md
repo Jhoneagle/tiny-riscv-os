@@ -2,7 +2,7 @@
 
 A minimal kernel written from scratch in C for the QEMU `virt` RISC-V machine.
 
-**Status:** M2 — memory: physical page allocator + Sv39 virtual memory.
+**Status:** M3 — scheduling: preemptive context switch between kernel threads.
 
 ## Prerequisites (native Windows — no VM)
 
@@ -35,7 +35,7 @@ cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/riscv-clang-toolchain.
 cmake --build build                    # produces build/kernel.elf
 cmake --build build --target run       # boots it under OpenSBI in QEMU
 ```
-Expected output (a paging self-test, then ticks continue at 2 Hz):
+Expected output (paging self-test, then two threads time-sliced by the timer):
 ```
 tiny-riscv-os: hello from S-mode!
 M2: Sv39 paging enabled.
@@ -44,12 +44,15 @@ walk va 0x40000000:
   L2 idx 1 pte ... -> pa ...
   L1 idx 0 pte ... -> pa ...
   L0 idx 0 pte ... -> pa ...
-M1: trap vector installed, timer armed -- ticks follow.
-tick 1
-tick 2
+M3: two threads created; entering scheduler (preemptive).
+thread A: 1
+thread B: 1
+thread A: 2
+thread B: 2
 ...
 ```
-Quit QEMU with **Ctrl-A** then **X**.
+The two threads never call `yield()`; they interleave purely because the 100 Hz
+timer preempts them. Quit QEMU with **Ctrl-A** then **X**.
 
 > Clang is inherently a cross-compiler — the RISC-V target is selected by
 > `cmake/riscv-clang-toolchain.cmake` (triple `riscv64-unknown-elf`), so no
@@ -88,6 +91,11 @@ lldb build/kernel.elf
    4 KiB pages from the kernel's end to `PHYSTOP`, and `kvminit`/`kvminithart`
    (`src/vm.c`) build an Sv39 kernel page table (identity-mapping kernel text
    R+X, the rest of RAM R+W, and the UART/CLINT MMIO) and switch paging on.
+7. `kernel_main` creates kernel threads and calls `scheduler` (`src/proc.c`),
+   which round-robins over runnable threads. `swtch` (`src/swtch.S`) saves one
+   thread's callee-saved registers and restores the next's. A thread runs with
+   interrupts enabled, so each timer tick preempts it via `yield`; the scheduler
+   itself runs with interrupts off so a tick can't corrupt a switch in flight.
 
 ## Files
 ```
@@ -97,9 +105,11 @@ kernel.ld                        linker script (base 0x80200000, .text.entry fir
 src/entry.S                      boot entry: set stack, zero .bss, call kernel_main
 src/trap.S                       trap vector: save/restore regs, call trap_handler
 src/trap.c                       trap handler, timer setup, scause decode
+src/swtch.S                      thread context switch (callee-saved registers)
 src/sbi.c                        SBI ecall wrappers (set_timer)
 src/kalloc.c                     physical 4 KiB page allocator (free list)
 src/vm.c                         Sv39 page tables (walk, mappages, kvminit)
+src/proc.c                       kernel threads + round-robin scheduler
 src/memlayout.h                  QEMU virt physical memory map constants
 src/riscv.h                      S-mode CSR accessors, paging macros, bit defs
 src/uart.c                       polled 16550 UART console
@@ -107,6 +117,6 @@ src/printf.c                     tiny freestanding printf
 src/main.c                       kernel_main
 ```
 
-## What's next (M3)
-Scheduling — context-switch between kernel threads (cooperative first, then
-preemptive via the timer).
+## What's next (M4)
+User processes + syscalls — drop to U-mode, trap into the kernel via `ecall`,
+and run a trivial user program.

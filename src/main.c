@@ -2,6 +2,7 @@
 
 #include "kalloc.h"
 #include "printf.h"
+#include "proc.h"
 #include "riscv.h"
 #include "trap.h"
 #include "uart.h"
@@ -30,21 +31,35 @@ static void vm_selftest(void)
     vmprint_walk(kernel_pagetable, testva);
 }
 
+/* A worker thread: spin without ever yielding, printing progress. Only the
+ * timer preempts it, so two of these interleave purely by time-slicing. */
+static void worker(void)
+{
+    uint64_t n = 0;
+    for (;;) {
+        n++;
+        if (n % 50000000UL == 0)
+            kprintf("thread %s: %lu\n", current->name, n / 50000000UL);
+    }
+}
+
 void kernel_main(void)
 {
     uart_puts("\n");
     uart_puts("tiny-riscv-os: hello from S-mode!\n");
 
-    kinit();         /* physical page allocator */
-    kvminit();       /* build the kernel page table */
-    kvminithart();   /* turn on Sv39 paging */
+    kinit();       /* physical page allocator */
+    kvminit();     /* build the kernel page table */
+    kvminithart(); /* turn on Sv39 paging */
     kprintf("M2: Sv39 paging enabled.\n");
     vm_selftest();
 
     trap_init();
-    timer_init();
-    kprintf("M1: trap vector installed, timer armed -- ticks follow.\n");
+    timer_init(); /* the 100 Hz tick now drives preemption */
 
-    for (;;)
-        __asm__ volatile("wfi");
+    thread_create(worker, "A");
+    thread_create(worker, "B");
+    kprintf("M3: two threads created; entering scheduler (preemptive).\n");
+
+    scheduler(); /* never returns */
 }
