@@ -4,7 +4,11 @@ project(tiny-riscv-os LANGUAGES C ASM)
 # --- Kernel image -----------------------------------------------------------
 add_executable(kernel.elf
     src/entry.S
+    src/trap.S
     src/uart.c
+    src/printf.c
+    src/sbi.c
+    src/trap.c
     src/main.c
 )
 
