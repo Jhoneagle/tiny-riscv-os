@@ -1,0 +1,17 @@
+# CMake out-of-source build tree
+/build/
+
+# Stray build artifacts (e.g. from an ad-hoc compile)
+*.o
+*.obj
+*.elf
+
+# Custom
+*.log
+.tmp/
+
+# Generated disk images / raw binaries (fs.img in M5, objcopy output)
+*.img
+*.bin
+
+

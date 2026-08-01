@@ -1,0 +1,87 @@
+# Tiny RISC-V OS
+
+A minimal kernel written from scratch in C for the QEMU `virt` RISC-V machine.
+
+**Status:** M0 — boot to "hello" (runnable in QEMU).
+
+## Prerequisites (native Windows — no VM)
+
+The whole toolchain is native Win32. Install via `winget`:
+```
+winget install --id LLVM.LLVM -e
+winget install --id Kitware.CMake -e
+winget install --id Ninja-build.Ninja -e
+winget install --id SoftwareFreedomConservancy.QEMU -e
+```
+Two installers don't self-register on `PATH` — add them (User → Path) and reopen
+the terminal:
+- `C:\Program Files\LLVM\bin`  (clang, lld, llvm-objdump, lldb)
+- `C:\Program Files\qemu`      (qemu-system-riscv64)
+
+Record the exact versions you used:
+```
+clang --version
+cmake --version
+ninja --version
+qemu-system-riscv64 --version
+```
+Verified working with: Clang 22.1.8, CMake 4.4.0, Ninja 1.13.2,
+QEMU 11.0.50. (WSL2/Ubuntu works as a fallback with the equivalent apt
+packages: `clang lld llvm cmake ninja-build qemu-system-misc`.)
+
+## Build & run
+```
+cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/riscv-clang-toolchain.cmake
+cmake --build build                    # produces build/kernel.elf
+cmake --build build --target run       # boots it under OpenSBI in QEMU
+```
+Expected output:
+```
+tiny-riscv-os: hello from S-mode!
+M0 boot OK -- halting in a wfi loop.
+```
+Quit QEMU with **Ctrl-A** then **X**.
+
+> Clang is inherently a cross-compiler — the RISC-V target is selected by
+> `cmake/riscv-clang-toolchain.cmake` (triple `riscv64-unknown-elf`), so no
+> separate cross-toolchain is needed. CMake is the single cross-platform build
+> (Windows, WSL2/Linux, macOS); to use GCC instead, point the toolchain file's
+> compiler vars at `riscv64-unknown-elf-gcc` and reconfigure.
+
+## Debug
+```
+cmake --build build --target debug     # QEMU halts at reset, gdb stub on :1234
+# in another shell (LLDB ships with LLVM):
+lldb build/kernel.elf
+(lldb) gdb-remote 1234
+(lldb) breakpoint set --name kernel_main
+(lldb) continue
+```
+`cmake --build build --target dump` disassembles the linked image
+(`llvm-objdump`). Inspect load addresses with
+`llvm-readobj --program-headers build/kernel.elf` (this LLVM package omits
+`llvm-readelf`).
+
+## How M0 boots
+1. QEMU starts; the built-in **OpenSBI** firmware runs in M-mode at
+   `0x80000000`.
+2. OpenSBI jumps to the loaded kernel at **`0x80200000`** in **S-mode**
+   (this is why `kernel.ld` links at `0x80200000`, not `0x80000000`).
+3. `src/entry.S` (`.text.entry`, kept first by the linker script) sets `sp` and
+   calls `kernel_main`.
+4. `kernel_main` prints via the NS16550 UART at `0x10000000` (MMIO), then parks
+   in a `wfi` loop.
+
+## Files
+```
+CMakeLists.txt                   primary build (Clang/LLVM + Ninja)
+cmake/riscv-clang-toolchain.cmake  bare-metal RISC-V cross target for CMake
+kernel.ld                        linker script (base 0x80200000, .text.entry first)
+src/entry.S                      boot entry: set stack, call kernel_main
+src/uart.c                       polled 16550 UART console
+src/main.c                       kernel_main
+```
+
+## What's next (M1)
+Traps & timer interrupts — install `stvec`, enable `sie.STIE`, handle the timer
+(via SBI `set_timer`), print a tick counter.

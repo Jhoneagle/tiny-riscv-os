@@ -1,0 +1,3 @@
+# Pin LF endings so assembly, C, the linker script, and CMake files never get
+# CRLF on Windows checkouts (CRLF in .S/.ld can break the freestanding build).
+* text=auto eol=lf
