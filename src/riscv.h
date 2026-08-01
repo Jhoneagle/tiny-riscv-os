@@ -63,6 +63,24 @@ static inline uint64_t r_time(void)
     return x;
 }
 
+static inline uint64_t r_satp(void)
+{
+    uint64_t x;
+    __asm__ volatile("csrr %0, satp" : "=r"(x));
+    return x;
+}
+
+static inline void w_satp(uint64_t x)
+{
+    __asm__ volatile("csrw satp, %0" : : "r"(x));
+}
+
+/* Flush the whole TLB. */
+static inline void sfence_vma(void)
+{
+    __asm__ volatile("sfence.vma zero, zero");
+}
+
 /* sstatus / sie bits */
 #define SSTATUS_SIE (1UL << 1) /* S-mode global interrupt enable */
 #define SIE_STIE    (1UL << 5) /* S-mode timer interrupt enable */
@@ -70,5 +88,39 @@ static inline uint64_t r_time(void)
 /* scause: high bit set => interrupt (else synchronous exception) */
 #define SCAUSE_INTERRUPT (1UL << 63)
 #define IRQ_S_TIMER      5     /* supervisor timer interrupt cause code */
+
+/* --- Sv39 paging --- */
+
+#define PGSIZE  4096
+#define PGSHIFT 12
+#define PGROUNDUP(a)   (((a) + PGSIZE - 1) & ~((uint64_t)PGSIZE - 1))
+#define PGROUNDDOWN(a) ((a) & ~((uint64_t)PGSIZE - 1))
+
+/* Page-table entry permission / status bits */
+#define PTE_V (1UL << 0) /* valid */
+#define PTE_R (1UL << 1) /* readable */
+#define PTE_W (1UL << 2) /* writable */
+#define PTE_X (1UL << 3) /* executable */
+#define PTE_U (1UL << 4) /* user-accessible */
+#define PTE_G (1UL << 5) /* global */
+#define PTE_A (1UL << 6) /* accessed */
+#define PTE_D (1UL << 7) /* dirty */
+
+/* Physical address <-> PTE (PPN sits in bits 53:10). */
+#define PA2PTE(pa)     ((((uint64_t)(pa)) >> 12) << 10)
+#define PTE2PA(pte)    ((((uint64_t)(pte)) >> 10) << 12)
+#define PTE_FLAGS(pte) ((uint64_t)(pte) & 0x3FF)
+
+/* Extract the 9-bit page-table index for a level (0..2) from a VA. */
+#define PXMASK         0x1FFUL
+#define PXSHIFT(level) (PGSHIFT + (9 * (level)))
+#define PX(level, va)  ((((uint64_t)(va)) >> PXSHIFT(level)) & PXMASK)
+
+/* satp: mode = Sv39 (8) in the top nibble, root table PPN in the low bits. */
+#define SATP_SV39     (8UL << 60)
+#define MAKE_SATP(pt) (SATP_SV39 | (((uint64_t)(pt)) >> 12))
+
+/* Highest Sv39 virtual address (one bit below the sign-extension boundary). */
+#define MAXVA (1UL << (9 + 9 + 9 + 12 - 1))
 
 #endif /* RISCV_H */

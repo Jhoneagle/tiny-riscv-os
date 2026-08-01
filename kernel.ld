@@ -20,6 +20,11 @@ SECTIONS
         *(.rodata .rodata.*)
     }
 
+    /* Page-align the text/rodata boundary so paging can map it R+X while the
+     * rest of RAM is mapped R+W. */
+    . = ALIGN(4096);
+    etext = .;
+
     .data : {
         *(.data .data.*)
     }

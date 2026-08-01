@@ -2,7 +2,7 @@
 
 A minimal kernel written from scratch in C for the QEMU `virt` RISC-V machine.
 
-**Status:** M1 — traps & timer interrupts (a steady tick counter under QEMU).
+**Status:** M2 — memory: physical page allocator + Sv39 virtual memory.
 
 ## Prerequisites (native Windows — no VM)
 
@@ -35,13 +35,18 @@ cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/riscv-clang-toolchain.
 cmake --build build                    # produces build/kernel.elf
 cmake --build build --target run       # boots it under OpenSBI in QEMU
 ```
-Expected output (ticks continue at 2 Hz):
+Expected output (a paging self-test, then ticks continue at 2 Hz):
 ```
 tiny-riscv-os: hello from S-mode!
+M2: Sv39 paging enabled.
+M2 selftest: wrote deadbeefcafef00d via VA 0x40000000, read ... via PA ... -- OK
+walk va 0x40000000:
+  L2 idx 1 pte ... -> pa ...
+  L1 idx 0 pte ... -> pa ...
+  L0 idx 0 pte ... -> pa ...
 M1: trap vector installed, timer armed -- ticks follow.
 tick 1
 tick 2
-tick 3
 ...
 ```
 Quit QEMU with **Ctrl-A** then **X**.
@@ -79,6 +84,10 @@ lldb build/kernel.elf
    `trap_handler` (`src/trap.c`), which prints a tick and re-arms the timer via
    the SBI `set_timer` call. A synchronous exception is decoded
    (`scause/sepc/stval`) and halted instead of silently looping.
+6. Before the timer is armed, `kinit` (`src/kalloc.c`) builds a free list of
+   4 KiB pages from the kernel's end to `PHYSTOP`, and `kvminit`/`kvminithart`
+   (`src/vm.c`) build an Sv39 kernel page table (identity-mapping kernel text
+   R+X, the rest of RAM R+W, and the UART/CLINT MMIO) and switch paging on.
 
 ## Files
 ```
@@ -89,12 +98,15 @@ src/entry.S                      boot entry: set stack, zero .bss, call kernel_m
 src/trap.S                       trap vector: save/restore regs, call trap_handler
 src/trap.c                       trap handler, timer setup, scause decode
 src/sbi.c                        SBI ecall wrappers (set_timer)
-src/riscv.h                      S-mode CSR accessors and bit definitions
+src/kalloc.c                     physical 4 KiB page allocator (free list)
+src/vm.c                         Sv39 page tables (walk, mappages, kvminit)
+src/memlayout.h                  QEMU virt physical memory map constants
+src/riscv.h                      S-mode CSR accessors, paging macros, bit defs
 src/uart.c                       polled 16550 UART console
 src/printf.c                     tiny freestanding printf
 src/main.c                       kernel_main
 ```
 
-## What's next (M2)
-Memory — a physical page allocator, then Sv39 virtual memory; map the kernel
-into its own address space.
+## What's next (M3)
+Scheduling — context-switch between kernel threads (cooperative first, then
+preemptive via the timer).

@@ -9,6 +9,8 @@ add_executable(kernel.elf
     src/printf.c
     src/sbi.c
     src/trap.c
+    src/kalloc.c
+    src/vm.c
     src/main.c
 )
 
