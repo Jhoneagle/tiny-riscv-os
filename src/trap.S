@@ -7,7 +7,7 @@
 .balign 4                       # stvec needs 4-byte alignment (mode bits = 0)
 .globl kernelvec
 kernelvec:
-    addi    sp, sp, -128
+    addi    sp, sp, -144
     sd      ra, 0(sp)
     sd      t0, 8(sp)
     sd      t1, 16(sp)
@@ -24,9 +24,17 @@ kernelvec:
     sd      a5, 104(sp)
     sd      a6, 112(sp)
     sd      a7, 120(sp)
+    csrr    t0, sepc
+    csrr    t1, sstatus
+    sd      t0, 128(sp)
+    sd      t1, 136(sp)
 
     call    trap_handler
 
+    ld      t0, 128(sp)
+    ld      t1, 136(sp)
+    csrw    sepc, t0
+    csrw    sstatus, t1
     ld      ra, 0(sp)
     ld      t0, 8(sp)
     ld      t1, 16(sp)
@@ -43,6 +51,6 @@ kernelvec:
     ld      a5, 104(sp)
     ld      a6, 112(sp)
     ld      a7, 120(sp)
-    addi    sp, sp, 128
+    addi    sp, sp, 144
 
     sret
