@@ -1,9 +1,12 @@
 #include <stdint.h>
 
+#include "bio.h"
 #include "kalloc.h"
+#include "plic.h"
 #include "printf.h"
 #include "proc.h"
 #include "riscv.h"
+#include "sbi.h"
 #include "trap.h"
 #include "uart.h"
 #include "virtio_disk.h"
@@ -32,29 +35,32 @@ static void vm_selftest(void)
     vmprint_walk(kernel_pagetable, testva);
 }
 
-/* Prove the disk works: write a byte pattern to a block, read it back into a
- * cleared buffer, and confirm it round-trips through the virtio-blk device. */
-static void disk_selftest(void)
+/* A kernel thread that exercises the buffer cache over the disk: write a byte
+ * pattern to a block through the cache, then read it back. The write-back goes
+ * to disk via virtio (interrupt-driven); the read-back is a cache hit, so only
+ * one disk read happens across the two breads. Powers off when done. */
+static void disk_test(void)
 {
-    static uint8_t block[BSIZE];
-
+    struct buf *b = bread(2); /* cache miss: one disk read */
     for (int i = 0; i < BSIZE; i++)
-        block[i] = (uint8_t)(i ^ 0x5a);
-    virtio_disk_rw(1, block, 1); /* write block 1 */
+        b->data[i] = (uint8_t)(i ^ 0xa5);
+    bwrite(b); /* write-through to disk */
+    brelse(b);
 
-    for (int i = 0; i < BSIZE; i++)
-        block[i] = 0;
-    virtio_disk_rw(1, block, 0); /* read it back */
-
+    b = bread(2); /* cache hit: no disk read */
     int ok = 1;
     for (int i = 0; i < BSIZE; i++) {
-        if (block[i] != (uint8_t)(i ^ 0x5a)) {
+        if (b->data[i] != (uint8_t)(i ^ 0xa5)) {
             ok = 0;
             break;
         }
     }
-    kprintf("M5 disk selftest: wrote+read block 1 (%d bytes) -- %s\n", BSIZE,
-            ok ? "OK" : "MISMATCH");
+    brelse(b);
+
+    kprintf("buffer cache: block 2 write+read -- %s (disk reads=%d for 2 breads)\n",
+            ok ? "OK" : "MISMATCH", bcache_disk_reads());
+
+    sbi_shutdown();
 }
 
 void kernel_main(void)
@@ -69,15 +75,15 @@ void kernel_main(void)
     vm_selftest();
 
     virtio_disk_init(); /* bring up the virtio-blk disk */
-    disk_selftest();
+    binit();            /* build the buffer cache over it */
+    plicinit();         /* route device IRQs... */
+    plicinithart();     /* ...to this hart's S-mode external line */
 
     trap_init();
-    timer_init(); /* the 100 Hz tick now drives preemption */
+    timer_init(); /* the 100 Hz tick drives preemption */
 
-    userinit(); /* create the first U-mode process from embedded initcode */
-    kprintf("M4: launching first user process (initcode).\n");
+    thread_create(disk_test, "disktest"); /* interrupt-driven disk I/O proof */
+    userinit();                           /* the first U-mode process */
 
-    scheduler(); /* returns only if every process has exited */
-
-    kprintf("kernel_main: no runnable processes; halting.\n");
+    scheduler(); /* runs procs; idles with interrupts on; never returns */
 }

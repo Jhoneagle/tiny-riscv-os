@@ -53,12 +53,13 @@ struct trapframe {
     /* 256 */ uint64_t t6;
 };
 
-enum procstate { UNUSED, RUNNABLE, RUNNING, DEAD };
+enum procstate { UNUSED, RUNNABLE, RUNNING, SLEEPING, DEAD };
 
 struct proc {
     struct context context;      /* saved registers for swtch */
     char *stack;                 /* bottom of this thread's kernel stack */
     enum procstate state;
+    void *chan;                  /* if SLEEPING, the wait channel we sleep on */
     int id;
     const char *name;
     void (*fn)(void);            /* kernel-thread entry (0 for a user process) */
@@ -69,7 +70,13 @@ extern struct proc *current; /* the proc running now (0 in the scheduler) */
 
 struct proc *thread_create(void (*fn)(void), const char *name);
 void userinit(void);  /* create the first user process from embedded initcode */
-void scheduler(void); /* round-robin; returns only when nothing is runnable */
+void scheduler(void); /* round-robin; idles with interrupts on, never returns */
 void yield(void);     /* give up the CPU (cooperative or from the timer) */
+
+/* Block the current proc on `chan` until wakeup(chan). Must be called with
+ * interrupts disabled (so a wakeup cannot race the state change); returns with
+ * interrupts still disabled. */
+void sleep(void *chan);
+void wakeup(void *chan); /* wake every proc sleeping on `chan` */
 
 #endif /* PROC_H */

@@ -14,4 +14,7 @@ void virtio_disk_init(void); /* reset and configure the virtio-blk device */
  * otherwise reads into `data`. Polls for completion. */
 void virtio_disk_rw(uint64_t blockno, uint8_t *data, int write);
 
+/* Handle a disk completion interrupt (called from the trap path via the PLIC). */
+void virtio_disk_intr(void);
+
 #endif /* VIRTIO_DISK_H */

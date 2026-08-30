@@ -15,7 +15,9 @@ add_executable(kernel.elf
     src/vm.c
     src/proc.c
     src/syscall.c
+    src/plic.c
     src/virtio_disk.c
+    src/bio.c
     src/main.c
 )
 

@@ -12,6 +12,8 @@
 #include "kalloc.h"
 #include "memlayout.h"
 #include "printf.h"
+#include "proc.h"
+#include "riscv.h"
 #include "virtio.h"
 #include "virtio_disk.h"
 
@@ -202,19 +204,15 @@ void virtio_disk_rw(uint64_t blockno, uint8_t *data, int write)
     __sync_synchronize();
     *R(VIRTIO_MMIO_QUEUE_NOTIFY) = 0; /* queue number */
 
-    /* Poll the used ring until our request lands. */
-    while (disk.info[idx[0]].done == 0) {
-        __sync_synchronize();
-        while (disk.used_idx != disk.used->idx) {
-            __sync_synchronize();
-            int id = disk.used->ring[disk.used_idx % NUM].id;
-            disk.info[id].done = 1;
-            disk.used_idx++;
-        }
-    }
-
-    /* Ack the device interrupt so it does not stay latched, then release. */
-    *R(VIRTIO_MMIO_INTERRUPT_ACK) = *R(VIRTIO_MMIO_INTERRUPT_STATUS) & 0x3;
+    /* Sleep until the interrupt handler marks this request done. Disable
+     * interrupts across the flag check + sleep so a completion cannot wake us
+     * before we are actually asleep (sleep returns with interrupts still off). */
+    int was_on = intr_get();
+    intr_off();
+    while (disk.info[idx[0]].done == 0)
+        sleep(&disk.info[idx[0]]);
+    if (was_on)
+        intr_on();
 
     char st = disk.info[idx[0]].status;
     free_desc(idx[0]);
@@ -223,4 +221,22 @@ void virtio_disk_rw(uint64_t blockno, uint8_t *data, int write)
 
     if (st != 0)
         panic("virtio_disk_rw: device reported an error");
+}
+
+/* Device-interrupt handler: called from the trap path when the PLIC reports the
+ * disk's IRQ. Acks the device, then drains the used ring, waking the sleeper
+ * waiting on each completed request. */
+void virtio_disk_intr(void)
+{
+    /* Acking lets the device raise the interrupt again for future requests. */
+    *R(VIRTIO_MMIO_INTERRUPT_ACK) = *R(VIRTIO_MMIO_INTERRUPT_STATUS) & 0x3;
+    __sync_synchronize();
+
+    while (disk.used_idx != disk.used->idx) {
+        __sync_synchronize();
+        int id = disk.used->ring[disk.used_idx % NUM].id;
+        disk.info[id].done = 1;
+        wakeup(&disk.info[id]);
+        disk.used_idx++;
+    }
 }

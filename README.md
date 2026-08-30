@@ -2,9 +2,9 @@
 
 A minimal kernel written from scratch in C for the QEMU `virt` RISC-V machine.
 
-**Status:** M5 (in progress) — filesystem. Stage 1 landed: a virtio-blk driver
-reads and writes disk blocks. M4 (user processes: `ecall` → `sys_write`/
-`sys_exit`) is complete.
+**Status:** M5 (in progress) — filesystem. So far: a virtio-blk driver with
+interrupt-driven block I/O (PLIC + `sleep`/`wakeup`) and a buffer cache over it.
+M4 (user processes: `ecall` → `sys_write`/`sys_exit`) is complete.
 
 ## Prerequisites (native Windows — no VM)
 
@@ -37,7 +37,8 @@ cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/riscv-clang-toolchain.
 cmake --build build                    # produces build/kernel.elf
 cmake --build build --target run       # boots it under OpenSBI in QEMU
 ```
-Expected output (paging + disk self-tests, then the first user process runs):
+Expected output (paging self-test, then a user process and a disk-I/O thread
+run concurrently):
 ```
 tiny-riscv-os: hello from S-mode!
 M2: Sv39 paging enabled.
@@ -46,20 +47,26 @@ walk va 0x40000000:
   L2 idx 1 pte ... -> pa ...
   L1 idx 0 pte ... -> pa ...
   L0 idx 0 pte ... -> pa ...
-M5 disk selftest: wrote+read block 1 (1024 bytes) -- OK
-M4: launching first user process (initcode).
 hello from U-mode via sys_write!
 sys_write: rejected bad user pointer 0x40000000
-initcode: exit(0) -- shutting down
+initcode: exit(0)
+buffer cache: block 2 write+read -- OK (disk reads=1 for 2 breads)
 ```
 The `run`/`debug` targets attach a 1 MiB raw disk (`build/fs.img`, created once
 by the `fsimg` step) as a virtio-mmio block device, forced to the modern
 (version 2) interface with `-global virtio-mmio.force-legacy=false`.
-`initcode` runs in U-mode and makes three syscalls: a `sys_write` that prints the
-greeting, a second `sys_write` with a deliberately unmapped pointer (the kernel
-validates it in `copyin` and returns −1 instead of faulting), and `sys_exit`,
-which powers the machine off via SBI — so QEMU exits on its own. (If you need to
-quit a hung run, use **Ctrl-A** then **X**.)
+
+Two things run under the scheduler: the U-mode `initcode` process and a kernel
+`disk_test` thread. `initcode` makes three syscalls — a `sys_write` that prints
+the greeting, a second `sys_write` with a deliberately unmapped pointer (the
+kernel validates it in `copyin` and returns −1 instead of faulting), and
+`sys_exit`, which retires the process. `disk_test` writes a block through the
+buffer cache and reads it back; the read-back is a cache hit, so only one disk
+read happens across the two `bread`s (that count is printed). The underlying
+disk I/O **sleeps** until the disk's PLIC interrupt wakes it — so the greeting
+(printed while `disk_test` is asleep) appears before the cache line. `disk_test`
+powers the machine off when done, so QEMU exits on its own. (If you need to quit
+a hung run, use **Ctrl-A** then **X**.)
 
 > Clang is inherently a cross-compiler — the RISC-V target is selected by
 > `cmake/riscv-clang-toolchain.cmake` (triple `riscv64-unknown-elf`), so no
@@ -97,12 +104,15 @@ lldb build/kernel.elf
 6. Before the timer is armed, `kinit` (`src/kalloc.c`) builds a free list of
    4 KiB pages from the kernel's end to `PHYSTOP`, and `kvminit`/`kvminithart`
    (`src/vm.c`) build an Sv39 kernel page table (identity-mapping kernel text
-   R+X, the rest of RAM R+W, and the UART/CLINT MMIO) and switch paging on.
+   R+X, the rest of RAM R+W, and the UART/virtio/PLIC/CLINT MMIO) and switch
+   paging on.
 7. `kernel_main` calls `scheduler` (`src/proc.c`), which round-robins over
    runnable procs. `swtch` (`src/swtch.S`) saves one proc's callee-saved
    registers and restores the next's. A proc runs with interrupts enabled, so
-   each timer tick preempts it via `yield`; the scheduler itself runs with
-   interrupts off so a tick can't corrupt a switch in flight.
+   each timer tick preempts it via `yield`; the scheduler runs with interrupts
+   off during a switch so a tick can't corrupt it, but idles with interrupts on
+   (via `wfi`) when nothing is runnable, so a device interrupt can wake a
+   sleeping proc.
 8. `userinit` (`src/proc.c`) creates the first **user process** from the
    `initcode` blob embedded by `user/initcode.S`, mapping it into the low
    (`PTE_U`) part of the page table. The scheduler enters it via `usertrapret`,
@@ -114,11 +124,21 @@ lldb build/kernel.elf
    `copyin`, which validates every user pointer (rejecting anything not mapped
    `PTE_U`) rather than trusting it.
 
-Before any of the user-facing steps, `virtio_disk_init` (`src/virtio_disk.c`)
-scans the eight virtio-mmio slots for the block device and configures its
-split-virtqueue rings; a boot self-test then writes a block and reads it back to
-prove `virtio_disk_rw` works. Completion is polled for now — interrupt-driven
-completion via the PLIC lands with the buffer cache in a later M5 stage.
+The disk is interrupt-driven. `virtio_disk_init` (`src/virtio_disk.c`) scans the
+eight virtio-mmio slots for the block device and configures its split-virtqueue
+rings; `plicinit`/`plicinithart` (`src/plic.c`) route the device's IRQ to hart
+0's S-mode external line. `virtio_disk_rw` submits a request and `sleep`s; when
+the disk finishes it raises an interrupt that the trap path routes (via the
+PLIC) to `virtio_disk_intr`, which `wakeup`s the sleeper. `sleep`/`wakeup`
+(`src/proc.c`) block and unblock a proc on a wait channel, with interrupts
+disabled around the state change so a completion can't be missed.
+
+Above the driver sits the **buffer cache** (`src/bio.c`): a fixed pool of block
+buffers on an LRU list. `bread` returns a locked buffer, reading from disk only
+on a cache miss; `bwrite` writes a buffer back through the driver; `brelse`
+releases it. Each buffer has a sleeplock (built on `sleep`/`wakeup`) held across
+its disk I/O so two threads never touch the same block at once — the poor-man's
+substitute for the spinlocks that arrive with SMP.
 
 ## Files
 ```
@@ -127,15 +147,17 @@ cmake/riscv-clang-toolchain.cmake  bare-metal RISC-V cross target for CMake
 kernel.ld                        linker script (base 0x80200000, .text.entry first)
 src/entry.S                      boot entry: set stack, zero .bss, call kernel_main
 src/trap.S                       kernel + user trap vectors (save/restore, uservec/userret)
-src/trap.c                       trap handlers, timer setup, user trap path
+src/trap.c                       trap handlers (timer, external, user), timer setup
 src/swtch.S                      thread context switch (callee-saved registers)
 src/sbi.c                        SBI ecall wrappers (set_timer, shutdown)
 src/kalloc.c                     physical 4 KiB page allocator (free list)
 src/vm.c                         Sv39 page tables (walk, mappages, kvminit, copyin)
-src/proc.c                       procs + round-robin scheduler + userinit
+src/proc.c                       procs + scheduler + userinit + sleep/wakeup
 src/syscall.c                    syscall dispatch (sys_write, sys_exit)
+src/plic.c                       PLIC driver (device IRQ routing, claim/complete)
 src/virtio.h                     virtio-mmio registers + virtqueue layout
-src/virtio_disk.c                virtio-blk driver (init, block read/write)
+src/virtio_disk.c                virtio-blk driver (init, block rw, completion intr)
+src/bio.c                        buffer cache (bread/bwrite/brelse over the disk)
 user/initcode.S                  first user program (embedded, runs in U-mode)
 src/memlayout.h                  QEMU virt physical memory map + user VA constants
 src/riscv.h                      S-mode CSR accessors, paging macros, bit defs
@@ -145,8 +167,7 @@ src/main.c                       kernel_main
 ```
 
 ## What's next (rest of M5)
-The block device is up; the filesystem stack goes on top of it: a buffer cache
-with interrupt-driven completion (PLIC), a write-ahead log for crash safety,
-inodes + directories + a bitmap allocator, per-process file descriptors, and the
-file syscalls (`open`/`read`/`write`/`close`/`dup`/`fstat`) — plus an offline
-`mkfs` to build `fs.img`.
+The buffer cache is up; the on-disk filesystem goes on top of it: a write-ahead
+log for crash safety, inodes + directories + a bitmap allocator, per-process
+file descriptors, and the file syscalls (`open`/`read`/`write`/`close`/`dup`/
+`fstat`) — plus an offline `mkfs` to build `fs.img`.

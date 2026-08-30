@@ -103,8 +103,9 @@ void userinit(void)
 }
 
 /* Round-robin over the thread table. Each swtch runs a proc until it yields
- * (voluntarily or via a timer-driven yield), then control returns here.
- * Returns when nothing is runnable so kernel_main can halt. */
+ * (voluntarily or via a timer-driven yield), then control returns here. When
+ * nothing is runnable, idle with interrupts enabled so a device interrupt can
+ * wake a sleeping proc. Never returns. */
 void scheduler(void)
 {
     for (;;) {
@@ -120,8 +121,39 @@ void scheduler(void)
             swtch(&sched_context, &p->context);
             current = 0; /* proc switched back to the scheduler */
         }
-        if (!ran)
-            return; /* no runnable procs left */
+        if (!ran) {
+            /* Idle. The scheduler otherwise runs with interrupts off; enable
+             * them here so a disk/timer interrupt can arrive and mark a
+             * sleeping proc runnable, then disable again before the next pass. */
+            intr_on();
+            __asm__ volatile("wfi");
+            intr_off();
+        }
+    }
+}
+
+/* Block on `chan`. Called with interrupts off; the swtch to the scheduler keeps
+ * them off, so no wakeup can slip in between marking us SLEEPING and switching
+ * away. Returns (interrupts still off) once someone wakeup()s this channel. */
+void sleep(void *chan)
+{
+    struct proc *p = current;
+    if (p == 0)
+        return; /* nothing to block outside a proc context */
+
+    p->chan = chan;
+    p->state = SLEEPING;
+    swtch(&p->context, &sched_context);
+    p->chan = 0; /* re-scheduled: wakeup ran and set us RUNNABLE */
+}
+
+/* Mark every proc sleeping on `chan` runnable. Called from interrupt context. */
+void wakeup(void *chan)
+{
+    for (int i = 0; i < NTHREAD; i++) {
+        struct proc *p = &threads[i];
+        if (p->state == SLEEPING && p->chan == chan)
+            p->state = RUNNABLE;
     }
 }
 

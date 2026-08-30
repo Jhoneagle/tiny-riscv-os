@@ -2,7 +2,6 @@
 
 #include "printf.h"
 #include "proc.h"
-#include "sbi.h"
 #include "syscall.h"
 #include "uart.h"
 #include "vm.h"
@@ -41,13 +40,14 @@ static uint64_t sys_write(void)
     return written;
 }
 
-/* sys_exit(code): report and power the machine off. Does not return. */
+/* sys_exit(code): retire the calling process. usertrap sees the DEAD state and
+ * switches to the scheduler, which never reschedules it; other procs run on. */
 static uint64_t sys_exit(void)
 {
     int code = (int)current->trapframe->a0;
-    kprintf("initcode: exit(%d) -- shutting down\n", code);
-    sbi_shutdown();
-    return 0; /* unreachable */
+    kprintf("initcode: exit(%d)\n", code);
+    current->state = DEAD;
+    return 0;
 }
 
 /* Decode the pending ecall: number in a7, args in a0..a5, result back in a0. */

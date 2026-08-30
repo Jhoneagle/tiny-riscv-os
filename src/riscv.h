@@ -109,10 +109,12 @@ static inline void intr_off(void)
 #define SSTATUS_SPIE (1UL << 5) /* interrupt-enable state before the trap */
 #define SSTATUS_SPP  (1UL << 8) /* previous privilege: 1=S, 0=U */
 #define SIE_STIE     (1UL << 5) /* S-mode timer interrupt enable */
+#define SIE_SEIE     (1UL << 9) /* S-mode external interrupt enable */
 
 /* scause: high bit set => interrupt (else synchronous exception) */
 #define SCAUSE_INTERRUPT (1UL << 63)
 #define IRQ_S_TIMER      5     /* supervisor timer interrupt cause code */
+#define IRQ_S_EXT        9     /* supervisor external interrupt cause code */
 #define SCAUSE_ECALL_U   8     /* environment call from U-mode (syscall) */
 
 /* --- Sv39 paging --- */

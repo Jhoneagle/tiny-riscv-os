@@ -1,11 +1,13 @@
 #include <stdint.h>
 
+#include "plic.h"
 #include "printf.h"
 #include "proc.h"
 #include "riscv.h"
 #include "sbi.h"
 #include "syscall.h"
 #include "trap.h"
+#include "virtio_disk.h"
 
 extern void kernelvec(void);          /* defined in trap.S */
 extern void uservec(void);            /* defined in trap.S */
@@ -51,11 +53,30 @@ static void hang(void)
         __asm__ volatile("wfi");
 }
 
+/* A supervisor external interrupt: ask the PLIC which device fired, dispatch it,
+ * and tell the PLIC we are done. Shared by the kernel and user trap paths. */
+static void devintr_ext(void)
+{
+    int irq = plic_claim();
+
+    if (irq >= 1 && irq <= 8) /* one of the virtio-mmio slots (the disk) */
+        virtio_disk_intr();
+    else if (irq != 0)
+        kprintf("\n*** unexpected external irq %d ***\n", irq);
+
+    if (irq != 0)
+        plic_complete(irq);
+}
+
 void trap_handler(void)
 {
     uint64_t cause = r_scause();
 
     if (cause & SCAUSE_INTERRUPT) {
+        if ((cause & 0xff) == IRQ_S_EXT) {
+            devintr_ext();
+            return;
+        }
         if ((cause & 0xff) == IRQ_S_TIMER) {
             timer_tick();
             if (current != 0) /* preempt the running thread */
@@ -103,7 +124,9 @@ void usertrap(void)
     uint64_t cause = r_scause();
 
     if (cause & SCAUSE_INTERRUPT) {
-        if ((cause & 0xff) == IRQ_S_TIMER) {
+        if ((cause & 0xff) == IRQ_S_EXT) {
+            devintr_ext();
+        } else if ((cause & 0xff) == IRQ_S_TIMER) {
             timer_tick();
             yield(); /* preempt the user process, same as a kernel thread */
         } else {
