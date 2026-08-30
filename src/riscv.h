@@ -48,6 +48,11 @@ static inline uint64_t r_sepc(void)
     return x;
 }
 
+static inline void w_sepc(uint64_t x)
+{
+    __asm__ volatile("csrw sepc, %0" : : "r"(x));
+}
+
 static inline uint64_t r_stval(void)
 {
     uint64_t x;
@@ -100,12 +105,15 @@ static inline void intr_off(void)
 }
 
 /* sstatus / sie bits */
-#define SSTATUS_SIE (1UL << 1) /* S-mode global interrupt enable */
-#define SIE_STIE    (1UL << 5) /* S-mode timer interrupt enable */
+#define SSTATUS_SIE  (1UL << 1) /* S-mode global interrupt enable */
+#define SSTATUS_SPIE (1UL << 5) /* interrupt-enable state before the trap */
+#define SSTATUS_SPP  (1UL << 8) /* previous privilege: 1=S, 0=U */
+#define SIE_STIE     (1UL << 5) /* S-mode timer interrupt enable */
 
 /* scause: high bit set => interrupt (else synchronous exception) */
 #define SCAUSE_INTERRUPT (1UL << 63)
 #define IRQ_S_TIMER      5     /* supervisor timer interrupt cause code */
+#define SCAUSE_ECALL_U   8     /* environment call from U-mode (syscall) */
 
 /* --- Sv39 paging --- */
 

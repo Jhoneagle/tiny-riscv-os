@@ -31,18 +31,6 @@ static void vm_selftest(void)
     vmprint_walk(kernel_pagetable, testva);
 }
 
-/* A worker thread: spin without ever yielding, printing progress. Only the
- * timer preempts it, so two of these interleave purely by time-slicing. */
-static void worker(void)
-{
-    uint64_t n = 0;
-    for (;;) {
-        n++;
-        if (n % 50000000UL == 0)
-            kprintf("thread %s: %lu\n", current->name, n / 50000000UL);
-    }
-}
-
 void kernel_main(void)
 {
     uart_puts("\n");
@@ -57,9 +45,10 @@ void kernel_main(void)
     trap_init();
     timer_init(); /* the 100 Hz tick now drives preemption */
 
-    thread_create(worker, "A");
-    thread_create(worker, "B");
-    kprintf("M3: two threads created; entering scheduler (preemptive).\n");
+    userinit(); /* create the first U-mode process from embedded initcode */
+    kprintf("M4: launching first user process (initcode).\n");
 
-    scheduler(); /* never returns */
+    scheduler(); /* returns only if every process has exited */
+
+    kprintf("kernel_main: no runnable processes; halting.\n");
 }

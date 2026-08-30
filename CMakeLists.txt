@@ -6,6 +6,7 @@ add_executable(kernel.elf
     src/entry.S
     src/trap.S
     src/swtch.S
+    user/initcode.S
     src/uart.c
     src/printf.c
     src/sbi.c
@@ -13,6 +14,7 @@ add_executable(kernel.elf
     src/kalloc.c
     src/vm.c
     src/proc.c
+    src/syscall.c
     src/main.c
 )
 

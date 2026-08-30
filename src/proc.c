@@ -1,8 +1,11 @@
 #include <stdint.h>
 
 #include "kalloc.h"
+#include "memlayout.h"
 #include "proc.h"
 #include "riscv.h"
+#include "trap.h"
+#include "vm.h"
 
 #define NTHREAD 4
 
@@ -12,6 +15,11 @@ static struct context sched_context; /* the scheduler's own saved context */
 struct proc *current;
 
 extern void swtch(struct context *old, struct context *new); /* swtch.S */
+
+/* The first user program, embedded in the kernel image by user/initcode.S and
+ * bracketed by these linker-visible symbols. */
+extern char user_start[];
+extern char user_end[];
 
 /* First thing a freshly scheduled thread runs. Enable interrupts (so the timer
  * can preempt it) and call its body; if the body ever returns, retire. */
@@ -48,21 +56,72 @@ struct proc *thread_create(void (*fn)(void), const char *name)
     return 0;
 }
 
-/* Round-robin over the thread table. Each swtch runs a thread until it yields
- * (voluntarily or via a timer-driven yield), then control returns here. */
+/* Create the first user process from the embedded initcode blob. It is a
+ * schedulable proc like any kernel thread, except it has a trapframe and, on
+ * first schedule, enters usertrapret (which drops it into U-mode) rather than a
+ * C function body. */
+void userinit(void)
+{
+    struct proc *p = 0;
+    for (int i = 0; i < NTHREAD; i++) {
+        if (threads[i].state == UNUSED) {
+            p = &threads[i];
+            p->id = i;
+            break;
+        }
+    }
+    if (p == 0)
+        return;
+
+    p->stack = kalloc();     /* kernel stack for its trap handling */
+    p->trapframe = kalloc(); /* saved user registers */
+    void *code = kalloc();   /* one page: user text + its message string */
+    void *ustack = kalloc(); /* one page: user stack */
+    if (p->stack == 0 || p->trapframe == 0 || code == 0 || ustack == 0)
+        return; /* out of memory: leave the slot UNUSED */
+
+    /* Copy the embedded program in and map it user-accessible. initcode is a
+     * few dozen bytes, well under a page. It is position-independent (medany
+     * PC-relative), so it runs correctly at USER_TEXT. */
+    uint64_t n = (uint64_t)(user_end - user_start);
+    for (uint64_t i = 0; i < n; i++)
+        ((char *)code)[i] = user_start[i];
+
+    mappages(kernel_pagetable, USER_TEXT, PGSIZE, (uint64_t)code,
+             PTE_R | PTE_X | PTE_U);
+    mappages(kernel_pagetable, USER_STACK, PGSIZE, (uint64_t)ustack,
+             PTE_R | PTE_W | PTE_U);
+
+    p->trapframe->epc = USER_TEXT;          /* first user instruction */
+    p->trapframe->sp = USER_STACK + PGSIZE; /* user stack grows down */
+
+    p->fn = 0;
+    p->name = "initcode";
+    p->context.ra = (uint64_t)usertrapret; /* scheduler drops it into user here */
+    p->context.sp = (uint64_t)p->stack + PGSIZE;
+    p->state = RUNNABLE;
+}
+
+/* Round-robin over the thread table. Each swtch runs a proc until it yields
+ * (voluntarily or via a timer-driven yield), then control returns here.
+ * Returns when nothing is runnable so kernel_main can halt. */
 void scheduler(void)
 {
     for (;;) {
+        int ran = 0;
         for (int i = 0; i < NTHREAD; i++) {
             struct proc *p = &threads[i];
             if (p->state != RUNNABLE)
                 continue;
 
+            ran = 1;
             p->state = RUNNING;
             current = p;
             swtch(&sched_context, &p->context);
-            current = 0; /* thread switched back to the scheduler */
+            current = 0; /* proc switched back to the scheduler */
         }
+        if (!ran)
+            return; /* no runnable procs left */
     }
 }
 

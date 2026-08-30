@@ -7,4 +7,7 @@
  * absolute time value. Also clears any pending timer interrupt. */
 void sbi_set_timer(uint64_t stime_value);
 
+/* SBI legacy shutdown: power the machine off (QEMU exits). Never returns. */
+void sbi_shutdown(void);
+
 #endif /* SBI_H */

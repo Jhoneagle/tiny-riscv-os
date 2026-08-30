@@ -92,6 +92,48 @@ void kvminithart(void)
     sfence_vma();
 }
 
+/* Translate a *user* virtual address to a physical one, refusing anything not
+ * mapped, not user-accessible, or not readable. Returns 0 on any failure — the
+ * caller must treat 0 as "reject" rather than dereferencing it. */
+uint64_t walkaddr(pagetable_t pt, uint64_t va)
+{
+    if (va >= MAXVA)
+        return 0;
+
+    pte_t *pte = walk(pt, va, 0);
+    if (pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0 || (*pte & PTE_R) == 0)
+        return 0;
+    return PTE2PA(*pte);
+}
+
+/* Copy len bytes from a user VA into a kernel buffer, one page at a time,
+ * validating every page through walkaddr. A bad user pointer aborts the copy
+ * with -1 instead of faulting the kernel. Physical pages are reachable directly
+ * because the kernel identity-maps all of RAM. */
+int copyin(pagetable_t pt, char *dst, uint64_t srcva, uint64_t len)
+{
+    while (len > 0) {
+        uint64_t va0 = PGROUNDDOWN(srcva);
+        uint64_t pa0 = walkaddr(pt, va0);
+        if (pa0 == 0)
+            return -1;
+
+        uint64_t off = srcva - va0;
+        uint64_t n = PGSIZE - off;
+        if (n > len)
+            n = len;
+
+        const char *src = (const char *)(pa0 + off);
+        for (uint64_t i = 0; i < n; i++)
+            dst[i] = src[i];
+
+        len -= n;
+        dst += n;
+        srcva = va0 + PGSIZE;
+    }
+    return 0;
+}
+
 void vmprint_walk(pagetable_t pt, uint64_t va)
 {
     kprintf("walk va %p:\n", (void *)va);

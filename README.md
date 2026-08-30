@@ -2,7 +2,8 @@
 
 A minimal kernel written from scratch in C for the QEMU `virt` RISC-V machine.
 
-**Status:** M3 — scheduling: preemptive context switch between kernel threads.
+**Status:** M4 — user processes: a U-mode program traps into the kernel via
+`ecall` for `sys_write`/`sys_exit`.
 
 ## Prerequisites (native Windows — no VM)
 
@@ -35,7 +36,7 @@ cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/riscv-clang-toolchain.
 cmake --build build                    # produces build/kernel.elf
 cmake --build build --target run       # boots it under OpenSBI in QEMU
 ```
-Expected output (paging self-test, then two threads time-sliced by the timer):
+Expected output (paging self-test, then the first user process runs and exits):
 ```
 tiny-riscv-os: hello from S-mode!
 M2: Sv39 paging enabled.
@@ -44,15 +45,16 @@ walk va 0x40000000:
   L2 idx 1 pte ... -> pa ...
   L1 idx 0 pte ... -> pa ...
   L0 idx 0 pte ... -> pa ...
-M3: two threads created; entering scheduler (preemptive).
-thread A: 1
-thread B: 1
-thread A: 2
-thread B: 2
-...
+M4: launching first user process (initcode).
+hello from U-mode via sys_write!
+sys_write: rejected bad user pointer 0x40000000
+initcode: exit(0) -- shutting down
 ```
-The two threads never call `yield()`; they interleave purely because the 100 Hz
-timer preempts them. Quit QEMU with **Ctrl-A** then **X**.
+`initcode` runs in U-mode and makes three syscalls: a `sys_write` that prints the
+greeting, a second `sys_write` with a deliberately unmapped pointer (the kernel
+validates it in `copyin` and returns −1 instead of faulting), and `sys_exit`,
+which powers the machine off via SBI — so QEMU exits on its own. (If you need to
+quit a hung run, use **Ctrl-A** then **X**.)
 
 > Clang is inherently a cross-compiler — the RISC-V target is selected by
 > `cmake/riscv-clang-toolchain.cmake` (triple `riscv64-unknown-elf`), so no
@@ -91,11 +93,21 @@ lldb build/kernel.elf
    4 KiB pages from the kernel's end to `PHYSTOP`, and `kvminit`/`kvminithart`
    (`src/vm.c`) build an Sv39 kernel page table (identity-mapping kernel text
    R+X, the rest of RAM R+W, and the UART/CLINT MMIO) and switch paging on.
-7. `kernel_main` creates kernel threads and calls `scheduler` (`src/proc.c`),
-   which round-robins over runnable threads. `swtch` (`src/swtch.S`) saves one
-   thread's callee-saved registers and restores the next's. A thread runs with
-   interrupts enabled, so each timer tick preempts it via `yield`; the scheduler
-   itself runs with interrupts off so a tick can't corrupt a switch in flight.
+7. `kernel_main` calls `scheduler` (`src/proc.c`), which round-robins over
+   runnable procs. `swtch` (`src/swtch.S`) saves one proc's callee-saved
+   registers and restores the next's. A proc runs with interrupts enabled, so
+   each timer tick preempts it via `yield`; the scheduler itself runs with
+   interrupts off so a tick can't corrupt a switch in flight.
+8. `userinit` (`src/proc.c`) creates the first **user process** from the
+   `initcode` blob embedded by `user/initcode.S`, mapping it into the low
+   (`PTE_U`) part of the page table. The scheduler enters it via `usertrapret`,
+   which `sret`s to U-mode. A syscall (`ecall`) or timer trap from user lands in
+   `uservec` (`src/trap.S`) → `usertrap` (`src/trap.c`); `syscall` (`src/syscall.c`)
+   dispatches `sys_write`/`sys_exit`. To keep M4 small there is no trampoline:
+   the kernel stays mapped (non-`U`) in the same table the user runs on, so the
+   trap path needs no `satp` switch. `sys_write` copies the user buffer in via
+   `copyin`, which validates every user pointer (rejecting anything not mapped
+   `PTE_U`) rather than trusting it.
 
 ## Files
 ```
@@ -103,20 +115,22 @@ CMakeLists.txt                   primary build (Clang/LLVM + Ninja)
 cmake/riscv-clang-toolchain.cmake  bare-metal RISC-V cross target for CMake
 kernel.ld                        linker script (base 0x80200000, .text.entry first)
 src/entry.S                      boot entry: set stack, zero .bss, call kernel_main
-src/trap.S                       trap vector: save/restore regs, call trap_handler
-src/trap.c                       trap handler, timer setup, scause decode
+src/trap.S                       kernel + user trap vectors (save/restore, uservec/userret)
+src/trap.c                       trap handlers, timer setup, user trap path
 src/swtch.S                      thread context switch (callee-saved registers)
-src/sbi.c                        SBI ecall wrappers (set_timer)
+src/sbi.c                        SBI ecall wrappers (set_timer, shutdown)
 src/kalloc.c                     physical 4 KiB page allocator (free list)
-src/vm.c                         Sv39 page tables (walk, mappages, kvminit)
-src/proc.c                       kernel threads + round-robin scheduler
-src/memlayout.h                  QEMU virt physical memory map constants
+src/vm.c                         Sv39 page tables (walk, mappages, kvminit, copyin)
+src/proc.c                       procs + round-robin scheduler + userinit
+src/syscall.c                    syscall dispatch (sys_write, sys_exit)
+user/initcode.S                  first user program (embedded, runs in U-mode)
+src/memlayout.h                  QEMU virt physical memory map + user VA constants
 src/riscv.h                      S-mode CSR accessors, paging macros, bit defs
 src/uart.c                       polled 16550 UART console
 src/printf.c                     tiny freestanding printf
 src/main.c                       kernel_main
 ```
 
-## What's next (M4)
-User processes + syscalls — drop to U-mode, trap into the kernel via `ecall`,
-and run a trivial user program.
+## What's next (M5)
+Filesystem — give the kernel a virtio-blk disk and a small on-disk filesystem,
+then read/write files through syscalls (`open`/`read`/`write`/`close`).
