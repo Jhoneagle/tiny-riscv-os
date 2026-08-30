@@ -1,7 +1,9 @@
 #include <stdint.h>
 
 #include "bio.h"
+#include "fs.h"
 #include "kalloc.h"
+#include "log.h"
 #include "plic.h"
 #include "printf.h"
 #include "proc.h"
@@ -35,30 +37,68 @@ static void vm_selftest(void)
     vmprint_walk(kernel_pagetable, testva);
 }
 
-/* A kernel thread that exercises the buffer cache over the disk: write a byte
- * pattern to a block through the cache, then read it back. The write-back goes
- * to disk via virtio (interrupt-driven); the read-back is a cache hit, so only
- * one disk read happens across the two breads. Powers off when done. */
-static void disk_test(void)
-{
-    struct buf *b = bread(2); /* cache miss: one disk read */
-    for (int i = 0; i < BSIZE; i++)
-        b->data[i] = (uint8_t)(i ^ 0xa5);
-    bwrite(b); /* write-through to disk */
-    brelse(b);
+/* Number of blocks the inode test writes: past NDIRECT (12) so the indirect
+ * block is exercised too. */
+#define FS_TEST_BLOCKS 13
 
-    b = bread(2); /* cache hit: no disk read */
+static uint8_t fs_buf[BSIZE];
+
+/* The byte a given (block, offset) should hold in the inode test. */
+static uint8_t fs_pattern(int blk, int i)
+{
+    return (uint8_t)((blk * 7 + i) & 0xff);
+}
+
+/* Kernel thread that exercises the inode layer: format/mount the filesystem,
+ * allocate a file inode, write FS_TEST_BLOCKS blocks through writei (spanning
+ * the direct/indirect boundary), then read them back and verify. Each write is
+ * its own log transaction so no single commit exceeds the log size. Powers off
+ * when done. */
+static void fs_test(void)
+{
+    fsinit(); /* read/format the superblock and start the log (does disk I/O) */
+
+    begin_op();
+    struct inode *ip = ialloc(T_FILE);
+    end_op();
+
+    ilock(ip);
+    ip->nlink = 1;
+    begin_op();
+    iupdate(ip);
+    end_op();
+
+    for (int blk = 0; blk < FS_TEST_BLOCKS; blk++) {
+        for (int i = 0; i < BSIZE; i++)
+            fs_buf[i] = fs_pattern(blk, i);
+        begin_op();
+        writei(ip, fs_buf, (uint32_t)blk * BSIZE, BSIZE);
+        end_op();
+    }
+
+    uint32_t inum = ip->inum;
+    uint32_t size = ip->size;
+    iunlock(ip);
+    iput(ip);
+
+    /* Re-fetch the inode from scratch and read every block back. */
+    struct inode *rp = iget(inum);
+    ilock(rp);
     int ok = 1;
-    for (int i = 0; i < BSIZE; i++) {
-        if (b->data[i] != (uint8_t)(i ^ 0xa5)) {
-            ok = 0;
-            break;
+    for (int blk = 0; blk < FS_TEST_BLOCKS && ok; blk++) {
+        readi(rp, fs_buf, (uint32_t)blk * BSIZE, BSIZE);
+        for (int i = 0; i < BSIZE; i++) {
+            if (fs_buf[i] != fs_pattern(blk, i)) {
+                ok = 0;
+                break;
+            }
         }
     }
-    brelse(b);
+    iunlock(rp);
+    iput(rp);
 
-    kprintf("buffer cache: block 2 write+read -- %s (disk reads=%d for 2 breads)\n",
-            ok ? "OK" : "MISMATCH", bcache_disk_reads());
+    kprintf("fs: inode %u write+read %d blocks (size=%u) -- %s\n", inum,
+            FS_TEST_BLOCKS, size, ok ? "OK" : "MISMATCH");
 
     sbi_shutdown();
 }
@@ -82,8 +122,8 @@ void kernel_main(void)
     trap_init();
     timer_init(); /* the 100 Hz tick drives preemption */
 
-    thread_create(disk_test, "disktest"); /* interrupt-driven disk I/O proof */
-    userinit();                           /* the first U-mode process */
+    thread_create(fs_test, "fstest"); /* write-ahead log proof */
+    userinit();                       /* the first U-mode process */
 
     scheduler(); /* runs procs; idles with interrupts on; never returns */
 }

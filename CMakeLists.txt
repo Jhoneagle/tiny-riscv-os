@@ -18,6 +18,8 @@ add_executable(kernel.elf
     src/plic.c
     src/virtio_disk.c
     src/bio.c
+    src/log.c
+    src/fs.c
     src/main.c
 )
 

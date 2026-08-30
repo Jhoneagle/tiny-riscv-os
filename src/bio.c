@@ -16,7 +16,7 @@
 #include "riscv.h"
 #include "virtio_disk.h"
 
-#define NBUF 16
+#define NBUF 30 /* >= LOGSIZE so a whole transaction's pinned buffers fit */
 
 static struct buf bufs[NBUF];
 static struct buf head; /* sentinel of the LRU doubly-linked list */
@@ -140,4 +140,24 @@ void brelse(struct buf *b)
 int bcache_disk_reads(void)
 {
     return disk_reads;
+}
+
+/* Pin/unpin: bump or drop refcnt without releasing the buffer, so the log can
+ * keep a modified buffer resident in the cache until its transaction commits. */
+void bpin(struct buf *b)
+{
+    int was_on = intr_get();
+    intr_off();
+    b->refcnt++;
+    if (was_on)
+        intr_on();
+}
+
+void bunpin(struct buf *b)
+{
+    int was_on = intr_get();
+    intr_off();
+    b->refcnt--;
+    if (was_on)
+        intr_on();
 }

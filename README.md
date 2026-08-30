@@ -3,8 +3,10 @@
 A minimal kernel written from scratch in C for the QEMU `virt` RISC-V machine.
 
 **Status:** M5 (in progress) — filesystem. So far: a virtio-blk driver with
-interrupt-driven block I/O (PLIC + `sleep`/`wakeup`) and a buffer cache over it.
-M4 (user processes: `ecall` → `sys_write`/`sys_exit`) is complete.
+interrupt-driven block I/O (PLIC + `sleep`/`wakeup`), a buffer cache, a
+write-ahead log for crash-safe writes, and an inode layer (superblock, block
+bitmap, direct/indirect block maps, `readi`/`writei`) over the log. M4 (user
+processes: `ecall` → `sys_write`/`sys_exit`) is complete.
 
 ## Prerequisites (native Windows — no VM)
 
@@ -50,23 +52,29 @@ walk va 0x40000000:
 hello from U-mode via sys_write!
 sys_write: rejected bad user pointer 0x40000000
 initcode: exit(0)
-buffer cache: block 2 write+read -- OK (disk reads=1 for 2 breads)
+fs: blank disk -- formatting
+fs: size=1024 nblocks=977 ninodes=200 inodestart=33 bmapstart=46
+fs: inode 1 write+read 13 blocks (size=13312) -- OK
 ```
 The `run`/`debug` targets attach a 1 MiB raw disk (`build/fs.img`, created once
 by the `fsimg` step) as a virtio-mmio block device, forced to the modern
-(version 2) interface with `-global virtio-mmio.force-legacy=false`.
+(version 2) interface with `-global virtio-mmio.force-legacy=false`. The kernel
+formats a blank disk on first boot, so that `fs: … formatting` line appears only
+once; later boots skip it and hand out the next free inode (inode 2, 3, …),
+which is itself proof the filesystem persists. To start over, delete
+`build/fs.img` and let the `fsimg` step recreate it blank.
 
 Two things run under the scheduler: the U-mode `initcode` process and a kernel
-`disk_test` thread. `initcode` makes three syscalls — a `sys_write` that prints
+`fs_test` thread. `initcode` makes three syscalls — a `sys_write` that prints
 the greeting, a second `sys_write` with a deliberately unmapped pointer (the
 kernel validates it in `copyin` and returns −1 instead of faulting), and
-`sys_exit`, which retires the process. `disk_test` writes a block through the
-buffer cache and reads it back; the read-back is a cache hit, so only one disk
-read happens across the two `bread`s (that count is printed). The underlying
-disk I/O **sleeps** until the disk's PLIC interrupt wakes it — so the greeting
-(printed while `disk_test` is asleep) appears before the cache line. `disk_test`
-powers the machine off when done, so QEMU exits on its own. (If you need to quit
-a hung run, use **Ctrl-A** then **X**.)
+`sys_exit`, which retires the process. `fs_test` mounts the filesystem, allocates
+a file inode, writes 13 blocks through `writei` (past the 12 direct blocks, so
+the indirect block is exercised) each as its own log transaction, then reads them
+back and verifies. Its disk I/O **sleeps** until the disk's PLIC interrupt wakes
+it — so the greeting (printed while `fs_test` is asleep) appears before the fs
+lines. `fs_test` powers the machine off when done, so QEMU exits on its own. (If
+you need to quit a hung run, use **Ctrl-A** then **X**.)
 
 > Clang is inherently a cross-compiler — the RISC-V target is selected by
 > `cmake/riscv-clang-toolchain.cmake` (triple `riscv64-unknown-elf`), so no
@@ -140,6 +148,27 @@ releases it. Each buffer has a sleeplock (built on `sleep`/`wakeup`) held across
 its disk I/O so two threads never touch the same block at once — the poor-man's
 substitute for the spinlocks that arrive with SMP.
 
+On top of the cache is a **write-ahead log** (`src/log.c`) for crash-safe
+writes. A transaction runs between `begin_op` and `end_op`; blocks changed
+inside it are handed to `log_write` (which pins them in the cache). When the last
+open op ends, `commit` first copies the changed blocks into the log area and
+writes the log header — the moment that header lands with a nonzero count, the
+transaction is durable — then installs the blocks to their real homes and clears
+the header. A crash before the header write loses the whole transaction; a crash
+after it is repaired at next boot by `initlog`, which redoes the install. So a
+multi-block write is all-or-nothing.
+
+On top of the log is the **inode layer** (`src/fs.c`). The disk is divided (per
+the superblock in block 1) into log, inode, bitmap, and data regions; `fsinit`
+reads the superblock and, on a blank disk, formats one in-kernel (an offline
+`mkfs` host tool is the usual approach, but this native-Windows setup has no
+guaranteed host C toolchain, so the kernel does it). `balloc` allocates zeroed
+data blocks from the bitmap; `bmap` maps a file offset to a disk block through 12
+direct addresses plus one single-indirect block; `ialloc`/`iget`/`ilock`/
+`iupdate` manage inodes (cached in a small table, each with a sleeplock);
+`readi`/`writei` copy bytes to/from a file, allocating blocks on demand. Every
+disk-modifying call runs inside a log transaction, so it is crash-safe.
+
 ## Files
 ```
 CMakeLists.txt                   primary build (Clang/LLVM + Ninja)
@@ -158,6 +187,8 @@ src/plic.c                       PLIC driver (device IRQ routing, claim/complete
 src/virtio.h                     virtio-mmio registers + virtqueue layout
 src/virtio_disk.c                virtio-blk driver (init, block rw, completion intr)
 src/bio.c                        buffer cache (bread/bwrite/brelse over the disk)
+src/log.c                        write-ahead log (begin_op/end_op, commit, recovery)
+src/fs.c                         inode layer (superblock, bitmap, bmap, readi/writei)
 user/initcode.S                  first user program (embedded, runs in U-mode)
 src/memlayout.h                  QEMU virt physical memory map + user VA constants
 src/riscv.h                      S-mode CSR accessors, paging macros, bit defs
@@ -167,7 +198,7 @@ src/main.c                       kernel_main
 ```
 
 ## What's next (rest of M5)
-The buffer cache is up; the on-disk filesystem goes on top of it: a write-ahead
-log for crash safety, inodes + directories + a bitmap allocator, per-process
-file descriptors, and the file syscalls (`open`/`read`/`write`/`close`/`dup`/
-`fstat`) — plus an offline `mkfs` to build `fs.img`.
+Inodes and block allocation are in place. Remaining: directories and pathname
+resolution (`dirlookup`/`dirlink`/`namei`), per-process file descriptors, and the
+file syscalls (`open`/`read`/`write`/`close`/`dup`/`fstat`) so a user program can
+open a file by name, write, close, reopen, and read it back.

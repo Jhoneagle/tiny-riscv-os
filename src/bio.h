@@ -24,4 +24,7 @@ void brelse(struct buf *b);       /* release a locked buffer */
 
 int bcache_disk_reads(void); /* count of actual disk reads (cache-miss evidence) */
 
+void bpin(struct buf *b);   /* keep a buffer resident (log holds it until commit) */
+void bunpin(struct buf *b); /* release a pin */
+
 #endif /* BIO_H */
