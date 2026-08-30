@@ -14,6 +14,7 @@
 #include "printf.h"
 #include "proc.h"
 #include "riscv.h"
+#include "spinlock.h"
 #include "virtio.h"
 #include "virtio_disk.h"
 
@@ -43,6 +44,8 @@ static struct disk {
     } info[NUM];
 
     struct virtio_blk_req ops[NUM]; /* request headers, one per descriptor */
+
+    struct spinlock lock; /* guards the rings, free map, and per-request info */
 } disk;
 
 static void panic(const char *msg)
@@ -67,6 +70,8 @@ void virtio_disk_init(void)
     }
     if (vbase == 0)
         panic("virtio_disk_init: no virtio-blk device in any slot");
+
+    initlock(&disk.lock, "virtio_disk");
 
     uint32_t status = 0;
     status |= VIRTIO_CONFIG_S_ACKNOWLEDGE;
@@ -167,6 +172,8 @@ void virtio_disk_rw(uint64_t blockno, uint8_t *data, int write)
 {
     uint64_t sector = blockno * (BSIZE / 512);
 
+    acquire(&disk.lock);
+
     int idx[3];
     if (alloc3_desc(idx) != 0)
         panic("virtio_disk_rw: no free descriptors");
@@ -204,20 +211,18 @@ void virtio_disk_rw(uint64_t blockno, uint8_t *data, int write)
     __sync_synchronize();
     *R(VIRTIO_MMIO_QUEUE_NOTIFY) = 0; /* queue number */
 
-    /* Sleep until the interrupt handler marks this request done. Disable
-     * interrupts across the flag check + sleep so a completion cannot wake us
-     * before we are actually asleep (sleep returns with interrupts still off). */
-    int was_on = intr_get();
-    intr_off();
+    /* Sleep until the interrupt handler marks this request done. disk.lock
+     * guards the done flag, and sleep releases it while blocked, so a completion
+     * cannot wake us before we are actually asleep. */
     while (disk.info[idx[0]].done == 0)
-        sleep(&disk.info[idx[0]]);
-    if (was_on)
-        intr_on();
+        sleep(&disk.info[idx[0]], &disk.lock);
 
     char st = disk.info[idx[0]].status;
     free_desc(idx[0]);
     free_desc(idx[1]);
     free_desc(idx[2]);
+
+    release(&disk.lock);
 
     if (st != 0)
         panic("virtio_disk_rw: device reported an error");
@@ -228,6 +233,8 @@ void virtio_disk_rw(uint64_t blockno, uint8_t *data, int write)
  * waiting on each completed request. */
 void virtio_disk_intr(void)
 {
+    acquire(&disk.lock);
+
     /* Acking lets the device raise the interrupt again for future requests. */
     *R(VIRTIO_MMIO_INTERRUPT_ACK) = *R(VIRTIO_MMIO_INTERRUPT_STATUS) & 0x3;
     __sync_synchronize();
@@ -236,7 +243,9 @@ void virtio_disk_intr(void)
         __sync_synchronize();
         int id = disk.used->ring[disk.used_idx % NUM].id;
         disk.info[id].done = 1;
-        wakeup(&disk.info[id]);
+        wakeup(&disk.info[id]); /* acquires ptable_lock: order disk.lock -> ptable */
         disk.used_idx++;
     }
+
+    release(&disk.lock);
 }

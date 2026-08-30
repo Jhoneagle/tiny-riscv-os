@@ -3,10 +3,11 @@
  * block that is already in memory, and (b) serializes access to each block so
  * two threads never touch the same block at once.
  *
- * Single hart, so the cache structure is protected by disabling interrupts
- * (which also disables preemption) for the brief lookup; each buffer then has a
- * sleeplock (built on sleep/wakeup) held across the — possibly sleeping — disk
- * I/O, so other buffers stay usable meanwhile. Real spinlocks arrive with SMP. */
+ * bcache_lock is a spinlock guarding the whole cache structure (the LRU list,
+ * refcnts, and each buffer's `locked` flag). Each buffer also acts as a
+ * sleeplock: bget sets b->locked under bcache_lock, then releases the spinlock
+ * so the — possibly sleeping — disk I/O runs without blocking other buffers;
+ * brelse clears it and wakes any waiter. */
 
 #include <stdint.h>
 
@@ -14,10 +15,12 @@
 #include "printf.h"
 #include "proc.h"
 #include "riscv.h"
+#include "spinlock.h"
 #include "virtio_disk.h"
 
 #define NBUF 30 /* >= LOGSIZE so a whole transaction's pinned buffers fit */
 
+static struct spinlock bcache_lock;
 static struct buf bufs[NBUF];
 static struct buf head; /* sentinel of the LRU doubly-linked list */
 static int disk_reads;  /* how many times we actually hit the disk */
@@ -31,6 +34,7 @@ static void panic(const char *msg)
 
 void binit(void)
 {
+    initlock(&bcache_lock, "bcache");
     head.prev = &head;
     head.next = &head;
     for (struct buf *b = bufs; b < bufs + NBUF; b++) {
@@ -41,44 +45,22 @@ void binit(void)
     }
 }
 
-/* Acquire a buffer's sleeplock, blocking while another thread holds it. */
-static void buf_lock(struct buf *b)
-{
-    int was_on = intr_get();
-    intr_off();
-    while (b->locked)
-        sleep(b);
-    b->locked = 1;
-    if (was_on)
-        intr_on();
-}
-
-static void buf_unlock(struct buf *b)
-{
-    int was_on = intr_get();
-    intr_off();
-    b->locked = 0;
-    wakeup(b);
-    if (was_on)
-        intr_on();
-}
-
 /* Find the cached buffer for blockno, or recycle the least-recently-used free
- * one. Returns it locked with refcnt bumped. */
+ * one. Returns it holding the buffer's sleeplock, with refcnt bumped. */
 static struct buf *bget(uint32_t blockno)
 {
     struct buf *b;
 
-    int was_on = intr_get();
-    intr_off();
+    acquire(&bcache_lock);
 
     /* Already cached? */
     for (b = head.next; b != &head; b = b->next) {
         if (b->assigned && b->blockno == blockno) {
             b->refcnt++;
-            if (was_on)
-                intr_on();
-            buf_lock(b);
+            while (b->locked) /* another holder: wait for the sleeplock */
+                sleep(b, &bcache_lock);
+            b->locked = 1;
+            release(&bcache_lock);
             return b;
         }
     }
@@ -90,9 +72,8 @@ static struct buf *bget(uint32_t blockno)
             b->blockno = blockno;
             b->valid = 0;
             b->refcnt = 1;
-            if (was_on)
-                intr_on();
-            buf_lock(b);
+            b->locked = 1; /* free (refcnt 0) => not held, so take it directly */
+            release(&bcache_lock);
             return b;
         }
     }
@@ -119,10 +100,9 @@ void bwrite(struct buf *b)
 
 void brelse(struct buf *b)
 {
-    buf_unlock(b);
-
-    int was_on = intr_get();
-    intr_off();
+    acquire(&bcache_lock);
+    b->locked = 0; /* release the sleeplock */
+    wakeup(b);
     b->refcnt--;
     if (b->refcnt == 0) {
         /* No holders: move to the head so it is the last to be recycled. */
@@ -133,8 +113,7 @@ void brelse(struct buf *b)
         head.next->prev = b;
         head.next = b;
     }
-    if (was_on)
-        intr_on();
+    release(&bcache_lock);
 }
 
 int bcache_disk_reads(void)
@@ -146,18 +125,14 @@ int bcache_disk_reads(void)
  * keep a modified buffer resident in the cache until its transaction commits. */
 void bpin(struct buf *b)
 {
-    int was_on = intr_get();
-    intr_off();
+    acquire(&bcache_lock);
     b->refcnt++;
-    if (was_on)
-        intr_on();
+    release(&bcache_lock);
 }
 
 void bunpin(struct buf *b)
 {
-    int was_on = intr_get();
-    intr_off();
+    acquire(&bcache_lock);
     b->refcnt--;
-    if (was_on)
-        intr_on();
+    release(&bcache_lock);
 }

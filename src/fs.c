@@ -16,11 +16,13 @@
 #include "printf.h"
 #include "proc.h"
 #include "riscv.h"
+#include "spinlock.h"
 #include "virtio_disk.h"
 
 #define NINODE 50 /* size of the in-memory inode table */
 
 static struct superblock sb;
+static struct spinlock itable_lock; /* guards ref/inum/valid and each ip->locked */
 static struct inode itable[NINODE];
 
 static void panic(const char *msg)
@@ -131,6 +133,7 @@ static void fsformat(void)
 
 void fsinit(void)
 {
+    initlock(&itable_lock, "itable");
     readsb(&sb);
     if (sb.magic != FSMAGIC) {
         kprintf("fs: blank disk -- formatting\n");
@@ -208,15 +211,13 @@ static uint32_t bmap(struct inode *ip, uint32_t bn)
 
 struct inode *iget(uint32_t inum)
 {
-    int was_on = intr_get();
-    intr_off();
+    acquire(&itable_lock);
 
     struct inode *empty = 0;
     for (struct inode *ip = itable; ip < itable + NINODE; ip++) {
         if (ip->ref > 0 && ip->inum == inum) {
             ip->ref++;
-            if (was_on)
-                intr_on();
+            release(&itable_lock);
             return ip;
         }
         if (empty == 0 && ip->ref == 0)
@@ -228,8 +229,7 @@ struct inode *iget(uint32_t inum)
     empty->inum = inum;
     empty->ref = 1;
     empty->valid = 0;
-    if (was_on)
-        intr_on();
+    release(&itable_lock);
     return empty;
 }
 
@@ -270,13 +270,11 @@ void ilock(struct inode *ip)
     if (ip == 0 || ip->ref < 1)
         panic("ilock: bad inode");
 
-    int was_on = intr_get();
-    intr_off();
+    acquire(&itable_lock);
     while (ip->locked)
-        sleep(ip);
+        sleep(ip, &itable_lock);
     ip->locked = 1;
-    if (was_on)
-        intr_on();
+    release(&itable_lock);
 
     if (!ip->valid) {
         struct buf *bp = bread(IBLOCK(ip->inum, sb));
@@ -299,21 +297,17 @@ void iunlock(struct inode *ip)
     if (ip == 0 || !ip->locked || ip->ref < 1)
         panic("iunlock: bad inode");
 
-    int was_on = intr_get();
-    intr_off();
+    acquire(&itable_lock);
     ip->locked = 0;
     wakeup(ip);
-    if (was_on)
-        intr_on();
+    release(&itable_lock);
 }
 
 void iput(struct inode *ip)
 {
-    int was_on = intr_get();
-    intr_off();
+    acquire(&itable_lock);
     ip->ref--; /* no delete-on-last-ref yet; that arrives with unlink */
-    if (was_on)
-        intr_on();
+    release(&itable_lock);
 }
 
 int readi(struct inode *ip, uint8_t *dst, uint32_t off, uint32_t n)

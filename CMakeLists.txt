@@ -52,6 +52,7 @@ add_executable(kernel.elf
     src/trap.c
     src/kalloc.c
     src/vm.c
+    src/spinlock.c
     src/proc.c
     src/syscall.c
     src/file.c
@@ -79,7 +80,7 @@ set_target_properties(kernel.elf PROPERTIES LINK_DEPENDS ${CMAKE_SOURCE_DIR}/ker
 set(QEMU qemu-system-riscv64)
 # force-legacy=false selects the modern (version 2) virtio-mmio interface our
 # driver speaks; QEMU otherwise defaults these transports to legacy (version 1).
-set(QEMUOPTS -machine virt -bios default -nographic
+set(QEMUOPTS -machine virt -bios default -nographic -smp 4
     -global virtio-mmio.force-legacy=false)
 
 # A blank raw disk backing the virtio-blk device. Created once (only if absent),

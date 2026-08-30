@@ -14,7 +14,7 @@
 
 static uint64_t arg_raw(int n)
 {
-    struct trapframe *tf = current->trapframe;
+    struct trapframe *tf = myproc()->trapframe;
     switch (n) {
     case 0: return tf->a0;
     case 1: return tf->a1;
@@ -37,7 +37,7 @@ static int arg_fd(int n, int *pfd, struct file **pf)
     int fd = arg_int(n);
     if (fd < 0 || fd >= NOFILE)
         return -1;
-    struct file *f = current->ofile[fd];
+    struct file *f = myproc()->ofile[fd];
     if (f == 0)
         return -1;
     if (pfd)
@@ -57,8 +57,8 @@ static int arg_str(int n, char *buf, int max)
 static int fdalloc(struct file *f)
 {
     for (int fd = 0; fd < NOFILE; fd++) {
-        if (current->ofile[fd] == 0) {
-            current->ofile[fd] = f;
+        if (myproc()->ofile[fd] == 0) {
+            myproc()->ofile[fd] = f;
             return fd;
         }
     }
@@ -74,8 +74,8 @@ static uint64_t sys_write(void)
     uint64_t uaddr = arg_raw(1);
     int n = arg_int(2);
 
-    if (fd >= 0 && fd < NOFILE && current->ofile[fd] != 0)
-        return (uint64_t)filewrite(current->ofile[fd], uaddr, n);
+    if (fd >= 0 && fd < NOFILE && myproc()->ofile[fd] != 0)
+        return (uint64_t)filewrite(myproc()->ofile[fd], uaddr, n);
 
     if (fd != 1 && fd != 2)
         return (uint64_t)-1;
@@ -116,7 +116,7 @@ static uint64_t sys_close(void)
     struct file *f;
     if (arg_fd(0, &fd, &f) < 0)
         return (uint64_t)-1;
-    current->ofile[fd] = 0;
+    myproc()->ofile[fd] = 0;
     fileclose(f);
     return 0;
 }
@@ -211,19 +211,19 @@ static uint64_t sys_exit(void)
     kprintf("fstest: exit(%d)\n", code);
 
     for (int fd = 0; fd < NOFILE; fd++) {
-        if (current->ofile[fd]) {
-            fileclose(current->ofile[fd]);
-            current->ofile[fd] = 0;
+        if (myproc()->ofile[fd]) {
+            fileclose(myproc()->ofile[fd]);
+            myproc()->ofile[fd] = 0;
         }
     }
-    current->state = DEAD;
+    myproc()->state = DEAD;
     return 0;
 }
 
 /* Decode the pending ecall: number in a7, args in a0..a5, result back in a0. */
 void syscall(void)
 {
-    struct trapframe *tf = current->trapframe;
+    struct trapframe *tf = myproc()->trapframe;
     uint64_t num = tf->a7;
 
     switch (num) {

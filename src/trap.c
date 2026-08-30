@@ -19,8 +19,8 @@ extern void userret(uint64_t tf);     /* defined in trap.S */
 #define TICKS_PER_SEC  100UL
 #define TIMER_INTERVAL (TIMEBASE_HZ / TICKS_PER_SEC)
 
-static uint64_t next_tick; /* absolute time of the next timer interrupt */
-static uint64_t ticks;     /* number of timer interrupts handled */
+static uint64_t next_tick[NCPU]; /* per-hart absolute time of the next tick */
+static uint64_t ticks;           /* total timer interrupts across all harts */
 
 void trap_init(void)
 {
@@ -29,9 +29,10 @@ void trap_init(void)
 
 void timer_init(void)
 {
-    next_tick = r_time() + TIMER_INTERVAL;
-    sbi_set_timer(next_tick);
-    w_sie(r_sie() | SIE_STIE); /* enable the timer source in sie */
+    int id = cpuid();
+    next_tick[id] = r_time() + TIMER_INTERVAL;
+    sbi_set_timer(next_tick[id]);
+    w_sie(r_sie() | SIE_STIE | SIE_SSIE); /* timer + software (IPI) sources */
 
     /* Note: the global sstatus.SIE is deliberately NOT set here. The scheduler
      * must run with interrupts off; each thread enables them itself (via
@@ -42,9 +43,18 @@ void timer_init(void)
 
 static void timer_tick(void)
 {
-    ticks++;
-    next_tick += TIMER_INTERVAL;
-    sbi_set_timer(next_tick); /* re-arm for the next tick */
+    __sync_fetch_and_add(&ticks, 1); /* shared across harts: bump atomically */
+    int id = cpuid();
+    next_tick[id] += TIMER_INTERVAL;
+    sbi_set_timer(next_tick[id]); /* re-arm this hart's next tick */
+}
+
+/* A supervisor software interrupt: another hart sent us an IPI (from wakeup) to
+ * break us out of wfi so the scheduler re-scans. Clear the pending bit so it
+ * does not immediately refire. */
+static void soft_intr(void)
+{
+    w_sip(r_sip() & ~SIP_SSIP);
 }
 
 static void hang(void)
@@ -77,9 +87,13 @@ void trap_handler(void)
             devintr_ext();
             return;
         }
+        if ((cause & 0xff) == IRQ_S_SOFT) {
+            soft_intr();
+            return;
+        }
         if ((cause & 0xff) == IRQ_S_TIMER) {
             timer_tick();
-            if (current != 0) /* preempt the running thread */
+            if (myproc() != 0) /* preempt the running thread */
                 yield();
             return;
         }
@@ -103,8 +117,10 @@ void usertrapret(void)
     intr_off();
     w_stvec((uint64_t)uservec);
 
-    struct trapframe *tf = current->trapframe;
-    tf->kernel_sp = (uint64_t)current->stack + PGSIZE; /* stack for the next trap */
+    struct proc *p = myproc();
+    struct trapframe *tf = p->trapframe;
+    tf->kernel_sp = (uint64_t)p->stack + PGSIZE; /* stack for the next trap */
+    tf->kernel_hartid = (uint64_t)cpuid();       /* uservec reloads tp from this */
 
     uint64_t x = r_sstatus();
     x &= ~SSTATUS_SPP; /* SPP=0: sret returns to U-mode */
@@ -120,12 +136,14 @@ void usertrap(void)
 {
     w_stvec((uint64_t)kernelvec); /* nested traps from here are kernel traps */
 
-    struct proc *p = current;
+    struct proc *p = myproc();
     uint64_t cause = r_scause();
 
     if (cause & SCAUSE_INTERRUPT) {
         if ((cause & 0xff) == IRQ_S_EXT) {
             devintr_ext();
+        } else if ((cause & 0xff) == IRQ_S_SOFT) {
+            soft_intr();
         } else if ((cause & 0xff) == IRQ_S_TIMER) {
             timer_tick();
             yield(); /* preempt the user process, same as a kernel thread */

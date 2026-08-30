@@ -52,9 +52,10 @@ struct trapframe {
     /* 240 */ uint64_t t4;
     /* 248 */ uint64_t t5;
     /* 256 */ uint64_t t6;
+    /* 264 */ uint64_t kernel_hartid; /* this hart's id; uservec reloads it into tp */
 };
 
-enum procstate { UNUSED, RUNNABLE, RUNNING, SLEEPING, DEAD };
+enum procstate { UNUSED, EMBRYO, RUNNABLE, RUNNING, SLEEPING, DEAD };
 
 struct proc {
     struct context context;      /* saved registers for swtch */
@@ -68,17 +69,37 @@ struct proc {
     struct file *ofile[NOFILE];  /* open files, indexed by file descriptor */
 };
 
-extern struct proc *current; /* the proc running now (0 in the scheduler) */
+/* Maximum harts we support. QEMU is booted with -smp NCPU. */
+#define NCPU 4
 
+/* Per-hart state. Each hart runs its own scheduler loop on its own stack; `proc`
+ * is the proc it is currently running (0 while in the scheduler), and `context`
+ * is the scheduler's own saved registers for swtch. noff/intena implement the
+ * nested interrupt-disable used by push_off/pop_off. */
+struct cpu {
+    struct proc *proc;      /* the proc running on this hart, or 0 */
+    struct context context; /* this hart's scheduler context */
+    int noff;               /* depth of push_off nesting */
+    int intena;             /* interrupt-enable state before the first push_off */
+};
+
+extern struct cpu cpus[NCPU];
+
+int cpuid(void);            /* this hart's id (read from tp) */
+struct cpu *mycpu(void);    /* this hart's cpu struct */
+struct proc *myproc(void);  /* the proc running on this hart (0 in the scheduler) */
+
+void procinit(void);        /* init the process-table lock */
 struct proc *thread_create(void (*fn)(void), const char *name);
 struct proc *userinit(void); /* create the first user process; returns it (0 on fail) */
-void scheduler(void); /* round-robin; idles with interrupts on, never returns */
+void scheduler(void); /* per-hart round-robin; idles with interrupts on, never returns */
 void yield(void);     /* give up the CPU (cooperative or from the timer) */
 
-/* Block the current proc on `chan` until wakeup(chan). Must be called with
- * interrupts disabled (so a wakeup cannot race the state change); returns with
- * interrupts still disabled. */
-void sleep(void *chan);
+/* Block the current proc on `chan`, atomically releasing `lk` while asleep and
+ * reacquiring it before returning. `lk` is the spinlock protecting the condition
+ * being waited on. */
+struct spinlock;
+void sleep(void *chan, struct spinlock *lk);
 void wakeup(void *chan); /* wake every proc sleeping on `chan` */
 
 #endif /* PROC_H */

@@ -2,7 +2,16 @@
 #include <stdint.h>
 
 #include "printf.h"
+#include "spinlock.h"
 #include "uart.h"
+
+/* Serializes kprintf across harts so concurrent output does not interleave. */
+static struct spinlock pr_lock;
+
+void printfinit(void)
+{
+    initlock(&pr_lock, "pr");
+}
 
 static void emit(char c)
 {
@@ -50,6 +59,7 @@ void kprintf(const char *fmt, ...)
     va_list ap;
     va_start(ap, fmt);
 
+    acquire(&pr_lock);
     for (; *fmt != '\0'; fmt++) {
         if (*fmt != '%') {
             emit(*fmt);
@@ -87,6 +97,7 @@ void kprintf(const char *fmt, ...)
             emit('%');
             break;
         case '\0':
+            release(&pr_lock);
             va_end(ap);
             return;
         default:
@@ -96,5 +107,6 @@ void kprintf(const char *fmt, ...)
         }
     }
 
+    release(&pr_lock);
     va_end(ap);
 }

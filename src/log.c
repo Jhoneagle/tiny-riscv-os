@@ -17,6 +17,7 @@
 #include "printf.h"
 #include "proc.h"
 #include "riscv.h"
+#include "spinlock.h"
 #include "virtio_disk.h"
 
 /* On-disk header, stored in the first log block. */
@@ -26,6 +27,7 @@ struct logheader {
 };
 
 static struct log {
+    struct spinlock lock; /* guards outstanding/committing/lh and the sleeps */
     int start;       /* block number of the header */
     int size;        /* total log blocks (header + data) */
     int outstanding; /* how many begin_op's have not yet end_op'd */
@@ -95,6 +97,7 @@ static void recover_from_log(void)
 
 void initlog(void)
 {
+    initlock(&log.lock, "log");
     log.start = LOG_START;
     log.size = LOGSIZE + 1;
     log.outstanding = 0;
@@ -104,20 +107,18 @@ void initlog(void)
 
 void begin_op(void)
 {
-    int was_on = intr_get();
-    intr_off();
+    acquire(&log.lock);
     for (;;) {
         if (log.committing) {
-            sleep(&log); /* wait for the in-flight commit to finish */
+            sleep(&log, &log.lock); /* wait for the in-flight commit to finish */
         } else if (log.lh.n + (log.outstanding + 1) * MAXOPBLOCKS > LOGSIZE) {
-            sleep(&log); /* not enough log space; wait for it to drain */
+            sleep(&log, &log.lock); /* not enough log space; wait for it to drain */
         } else {
             log.outstanding += 1;
             break;
         }
     }
-    if (was_on)
-        intr_on();
+    release(&log.lock);
 }
 
 /* Copy modified blocks from the cache into the log area. */
@@ -148,8 +149,7 @@ void end_op(void)
 {
     int do_commit = 0;
 
-    int was_on = intr_get();
-    intr_off();
+    acquire(&log.lock);
     log.outstanding -= 1;
     if (log.committing)
         panic("end_op: already committing");
@@ -159,17 +159,14 @@ void end_op(void)
     } else {
         wakeup(&log); /* a begin_op may be waiting for log space */
     }
-    if (was_on)
-        intr_on();
+    release(&log.lock);
 
     if (do_commit) {
-        commit(); /* runs with interrupts on; does disk I/O via the cache */
-        int w = intr_get();
-        intr_off();
+        commit(); /* runs without the log lock; does disk I/O via the cache */
+        acquire(&log.lock);
         log.committing = 0;
         wakeup(&log);
-        if (w)
-            intr_on();
+        release(&log.lock);
     }
 }
 
@@ -178,8 +175,7 @@ void end_op(void)
  * cached until commit installs it. */
 void log_write(struct buf *b)
 {
-    int was_on = intr_get();
-    intr_off();
+    acquire(&log.lock);
 
     if (log.lh.n >= LOGSIZE)
         panic("log_write: transaction too big");
@@ -195,6 +191,5 @@ void log_write(struct buf *b)
         log.lh.n++;
     }
 
-    if (was_on)
-        intr_on();
+    release(&log.lock);
 }

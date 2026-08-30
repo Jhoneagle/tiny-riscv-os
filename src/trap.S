@@ -105,6 +105,7 @@ uservec:
     sd      t0, 8(a0)
 
     ld      sp, 0(a0)               # switch to the kernel stack
+    ld      tp, 264(a0)             # restore this hart's id (user may have clobbered tp)
     call    usertrap                # C handler; returns to user via userret
 1:
     j       1b                      # usertrap never returns here

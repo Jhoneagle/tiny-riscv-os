@@ -68,6 +68,33 @@ static inline uint64_t r_time(void)
     return x;
 }
 
+/* Thread pointer (tp): we stash the hart id here at boot so cpuid() is a cheap
+ * register read. */
+static inline uint64_t r_tp(void)
+{
+    uint64_t x;
+    __asm__ volatile("mv %0, tp" : "=r"(x));
+    return x;
+}
+
+static inline void w_tp(uint64_t x)
+{
+    __asm__ volatile("mv tp, %0" : : "r"(x));
+}
+
+/* S-mode interrupt-pending register (holds SSIP for software interrupts/IPIs). */
+static inline uint64_t r_sip(void)
+{
+    uint64_t x;
+    __asm__ volatile("csrr %0, sip" : "=r"(x));
+    return x;
+}
+
+static inline void w_sip(uint64_t x)
+{
+    __asm__ volatile("csrw sip, %0" : : "r"(x));
+}
+
 static inline uint64_t r_satp(void)
 {
     uint64_t x;
@@ -108,11 +135,15 @@ static inline void intr_off(void)
 #define SSTATUS_SIE  (1UL << 1) /* S-mode global interrupt enable */
 #define SSTATUS_SPIE (1UL << 5) /* interrupt-enable state before the trap */
 #define SSTATUS_SPP  (1UL << 8) /* previous privilege: 1=S, 0=U */
+#define SIE_SSIE     (1UL << 1) /* S-mode software interrupt enable (IPIs) */
 #define SIE_STIE     (1UL << 5) /* S-mode timer interrupt enable */
 #define SIE_SEIE     (1UL << 9) /* S-mode external interrupt enable */
 
+#define SIP_SSIP     (1UL << 1) /* S-mode software interrupt pending (an IPI) */
+
 /* scause: high bit set => interrupt (else synchronous exception) */
 #define SCAUSE_INTERRUPT (1UL << 63)
+#define IRQ_S_SOFT       1     /* supervisor software interrupt cause code (IPI) */
 #define IRQ_S_TIMER      5     /* supervisor timer interrupt cause code */
 #define IRQ_S_EXT        9     /* supervisor external interrupt cause code */
 #define SCAUSE_ECALL_U   8     /* environment call from U-mode (syscall) */

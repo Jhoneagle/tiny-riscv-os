@@ -18,6 +18,7 @@ struct file {
 
 #define NOFILE 16 /* open files per process */
 
+void fileinit(void);
 struct file *filealloc(void);
 struct file *filedup(struct file *f);
 void fileclose(struct file *f);

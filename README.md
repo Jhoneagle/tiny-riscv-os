@@ -2,11 +2,20 @@
 
 A minimal kernel written from scratch in C for the QEMU `virt` RISC-V machine.
 
-**Status:** M5 — filesystem: complete. A U-mode C program opens a file by name,
-writes, closes, reopens, and reads the same bytes back through `open`/`read`/
-`write`/`close` syscalls, over a virtio-blk driver, buffer cache, write-ahead
-log, inode layer, and directories/pathnames — and the data persists across
-reboots.
+**Status:** M6 — multi-hart / SMP: complete. The kernel boots all four harts
+(`-smp 4`), each running its own scheduler on its own stack; kernel threads
+migrate freely across harts. Every shared structure (the page-allocator free
+list, the process table/scheduler, the buffer cache, the log, the inode and
+open-file tables, the disk driver, the console) is now covered by a real
+spinlock (`amoswap`) with nested interrupt-disable (`push_off`/`pop_off`), and
+harts wake each other with SBI IPIs. A stress test hammers the allocator and
+scheduler from six worker threads across all harts with no corruption, and the
+M5 filesystem + user round-trip still passes under true concurrency.
+
+Earlier: M5 — filesystem. A U-mode C program opens a file by name, writes,
+closes, reopens, and reads the same bytes back through `open`/`read`/`write`/
+`close` syscalls, over a virtio-blk driver, buffer cache, write-ahead log, inode
+layer, and directories/pathnames — and the data persists across reboots.
 
 ## Prerequisites (native Windows — no VM)
 
@@ -39,8 +48,8 @@ cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/riscv-clang-toolchain.
 cmake --build build                    # produces build/kernel.elf
 cmake --build build --target run       # boots it under OpenSBI in QEMU
 ```
-Expected output (paging self-test, filesystem mount, then the user program's
-file round-trip):
+Expected output (paging self-test, the SMP stress test across all harts, then
+the filesystem mount and the user program's file round-trip):
 ```
 tiny-riscv-os: hello from S-mode!
 M2: Sv39 paging enabled.
@@ -49,14 +58,26 @@ walk va 0x40000000:
   L2 idx 1 pte ... -> pa ...
   L1 idx 0 pte ... -> pa ...
   L0 idx 0 pte ... -> pa ...
-fs: blank disk -- formatting
+M6: SMP stress test -- 6 workers x 30000 iters over 4 harts
+hart 2: online
+hart 0: online
+hart 3: online
+  worker 1 done: 60000 allocs, ran on harts 0xf (1/6)
+  ... (each worker's mask 0xf means it ran on all four harts)
+M6: stress test OK -- 360000 total allocs, free list intact
 fs: size=1024 nblocks=977 ninodes=200 inodestart=33 bmapstart=46
 fstest: file round-trip OK
 fstest: exit(0)
 ```
-The `run`/`debug` targets attach a 1 MiB raw disk (`build/fs.img`, created once
-by the `fsimg` step) as a virtio-mmio block device, forced to the modern
-(version 2) interface with `-global virtio-mmio.force-legacy=false`. The kernel
+The three `hart N: online` lines come from the non-boot harts (QEMU/OpenSBI picks
+the boot hart by lottery, so which id is missing varies from run to run). Each
+worker's `harts 0xf` bitmask shows it was scheduled on all four harts — proof
+that threads migrate. `fs: blank disk -- formatting` also appears on the very
+first boot, before `fs.img` has a filesystem.
+The `run`/`debug` targets boot QEMU with `-smp 4` (four harts) and attach a 1 MiB
+raw disk (`build/fs.img`, created once by the `fsimg` step) as a virtio-mmio
+block device, forced to the modern (version 2) interface with
+`-global virtio-mmio.force-legacy=false`. The kernel
 formats a blank disk on first boot, so the `fs: … formatting` line appears only
 once; on later boots the file is already there and still reads back correctly —
 proof the filesystem persists. To start over, delete `build/fs.img` and let the
@@ -171,6 +192,31 @@ with `.`/`..`). `namei` resolves an absolute path by walking components from the
 root, `dirlookup`-ing each. So a file can be created, linked into the root by
 name, and later reopened with `namei("/name")`.
 
+**SMP (M6).** QEMU boots with `-smp 4`. The boot hart (chosen by an OpenSBI
+lottery — *not* necessarily hart 0) runs `kernel_main`, builds all the shared
+structures, then releases the other harts through the **SBI HSM** `hart_start`
+call (`start_secondary_harts`); each enters `_hart_start` (`src/entry.S`) on its
+own stack, records its id in `tp`, and joins the scheduler via `hart_main`. Every
+hart runs the same round-robin `scheduler` over one shared process table, so a
+thread runs on whatever hart picks it up next — threads migrate.
+
+Correctness under true concurrency rests on **spinlocks** (`src/spinlock.c`):
+`acquire`/`release` built on `amoswap` (the `__sync` atomics), each bracketed by
+`push_off`/`pop_off` — a per-hart nested interrupt-disable that restores the
+prior state only when the outermost lock is released. Every shared structure has
+a covering lock: the kalloc free list, the process table (one lock guarding all
+scheduling state, `sleep`/`wakeup`, and the scheduler scan), the buffer cache,
+the log, the inode and open-file tables, the virtio disk, and the console. The
+lock order is a strict DAG (subsystem locks → the process-table lock; the log
+lock → the buffer-cache lock), so there is no lock-order inversion. `sleep` now
+takes the lock guarding its condition and releases it atomically with going to
+sleep. `wakeup` marks sleepers runnable and then sends an **SBI IPI** (a
+supervisor software interrupt, cleared in the trap handler) to the other harts so
+an idle one picks the woken thread up promptly instead of waiting for its next
+timer tick. Because the boot hart isn't fixed, device IRQs are enabled on every
+hart's PLIC context (the PLIC hands the claim to exactly one); `tp` is reloaded
+from the trapframe in `uservec`, since user code can clobber it.
+
 The top layer turns all this into **file descriptors and syscalls**. A
 `struct file` (`src/file.c`) is a reference to an inode plus a cursor and access
 mode; each process has an `ofile[]` table indexed by fd. `open` (with `O_CREATE`)
@@ -193,7 +239,8 @@ src/swtch.S                      thread context switch (callee-saved registers)
 src/sbi.c                        SBI ecall wrappers (set_timer, shutdown)
 src/kalloc.c                     physical 4 KiB page allocator (free list)
 src/vm.c                         Sv39 page tables (walk, mappages, copyin/out/instr)
-src/proc.c                       procs + scheduler + userinit + sleep/wakeup
+src/spinlock.c                   SMP spinlocks (acquire/release, push_off/pop_off)
+src/proc.c                       procs + per-hart scheduler + userinit + sleep/wakeup
 src/syscall.c                    syscall dispatch (open/read/write/close/exit)
 src/file.c                       open-file objects (filealloc/read/write/close)
 src/plic.c                       PLIC driver (device IRQ routing, claim/complete)
@@ -214,9 +261,9 @@ src/printf.c                     tiny freestanding printf
 src/main.c                       kernel_main
 ```
 
-## What's next (M6)
-Multi-hart / SMP — bring up secondary cores with the SBI HSM extension, give each
-its own stack and per-hart state, and make the kernel safe under true concurrency:
-real spinlocks (`amoswap`/`lr`/`sc`) over every shared structure (the interrupts-
-off critical sections and per-object sleeplocks used so far are single-hart
-stand-ins), interrupt-disable nesting, and inter-processor interrupts.
+## What's next (M7)
+Shell + userland — assemble the pieces into an interactive system: `fork`, `exec`
+(load an ELF from the M5 filesystem), `wait`, `exit`, plus `pipe` and I/O
+redirection; a line-buffered console driver feeding `read` on fd 0; and a tiny
+`sh` with a handful of coreutils (`echo`, `cat`, `ls`, `wc`) stored in `fs.img`,
+so you can type `ls`, `cat README`, or `echo hi | wc` at a prompt.

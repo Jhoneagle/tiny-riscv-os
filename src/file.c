@@ -10,54 +10,53 @@
 #include "log.h"
 #include "printf.h"
 #include "riscv.h"
+#include "spinlock.h"
 #include "virtio_disk.h"
 #include "vm.h"
 
 #define NFILE 50 /* system-wide open files */
 
+static struct spinlock ftable_lock;
 static struct file ftable[NFILE];
+
+void fileinit(void)
+{
+    initlock(&ftable_lock, "ftable");
+}
 
 struct file *filealloc(void)
 {
-    int was_on = intr_get();
-    intr_off();
+    acquire(&ftable_lock);
     for (struct file *f = ftable; f < ftable + NFILE; f++) {
         if (f->ref == 0) {
             f->ref = 1;
-            if (was_on)
-                intr_on();
+            release(&ftable_lock);
             return f;
         }
     }
-    if (was_on)
-        intr_on();
+    release(&ftable_lock);
     return 0;
 }
 
 struct file *filedup(struct file *f)
 {
-    int was_on = intr_get();
-    intr_off();
+    acquire(&ftable_lock);
     f->ref++;
-    if (was_on)
-        intr_on();
+    release(&ftable_lock);
     return f;
 }
 
 void fileclose(struct file *f)
 {
-    int was_on = intr_get();
-    intr_off();
+    acquire(&ftable_lock);
     if (--f->ref > 0) {
-        if (was_on)
-            intr_on();
+        release(&ftable_lock);
         return;
     }
     struct file ff = *f; /* capture, then release the slot */
     f->ref = 0;
     f->type = FD_NONE;
-    if (was_on)
-        intr_on();
+    release(&ftable_lock);
 
     if (ff.type == FD_INODE) {
         begin_op();
