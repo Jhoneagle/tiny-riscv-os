@@ -4,6 +4,8 @@
 /* QEMU virt physical memory map (the pieces M2 needs). */
 
 #define UART0      0x10000000UL /* NS16550 UART registers */
+#define VIRTIO0    0x10001000UL /* base of the 8 virtio-mmio slots */
+#define VIRTIO0_SIZE 0x00008000UL /* 8 slots * 4 KiB (the disk is in one of them) */
 #define CLINT      0x02000000UL /* core-local interruptor */
 #define CLINT_SIZE 0x00010000UL
 

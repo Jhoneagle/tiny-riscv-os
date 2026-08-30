@@ -2,8 +2,9 @@
 
 A minimal kernel written from scratch in C for the QEMU `virt` RISC-V machine.
 
-**Status:** M4 — user processes: a U-mode program traps into the kernel via
-`ecall` for `sys_write`/`sys_exit`.
+**Status:** M5 (in progress) — filesystem. Stage 1 landed: a virtio-blk driver
+reads and writes disk blocks. M4 (user processes: `ecall` → `sys_write`/
+`sys_exit`) is complete.
 
 ## Prerequisites (native Windows — no VM)
 
@@ -36,7 +37,7 @@ cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/riscv-clang-toolchain.
 cmake --build build                    # produces build/kernel.elf
 cmake --build build --target run       # boots it under OpenSBI in QEMU
 ```
-Expected output (paging self-test, then the first user process runs and exits):
+Expected output (paging + disk self-tests, then the first user process runs):
 ```
 tiny-riscv-os: hello from S-mode!
 M2: Sv39 paging enabled.
@@ -45,11 +46,15 @@ walk va 0x40000000:
   L2 idx 1 pte ... -> pa ...
   L1 idx 0 pte ... -> pa ...
   L0 idx 0 pte ... -> pa ...
+M5 disk selftest: wrote+read block 1 (1024 bytes) -- OK
 M4: launching first user process (initcode).
 hello from U-mode via sys_write!
 sys_write: rejected bad user pointer 0x40000000
 initcode: exit(0) -- shutting down
 ```
+The `run`/`debug` targets attach a 1 MiB raw disk (`build/fs.img`, created once
+by the `fsimg` step) as a virtio-mmio block device, forced to the modern
+(version 2) interface with `-global virtio-mmio.force-legacy=false`.
 `initcode` runs in U-mode and makes three syscalls: a `sys_write` that prints the
 greeting, a second `sys_write` with a deliberately unmapped pointer (the kernel
 validates it in `copyin` and returns −1 instead of faulting), and `sys_exit`,
@@ -109,6 +114,12 @@ lldb build/kernel.elf
    `copyin`, which validates every user pointer (rejecting anything not mapped
    `PTE_U`) rather than trusting it.
 
+Before any of the user-facing steps, `virtio_disk_init` (`src/virtio_disk.c`)
+scans the eight virtio-mmio slots for the block device and configures its
+split-virtqueue rings; a boot self-test then writes a block and reads it back to
+prove `virtio_disk_rw` works. Completion is polled for now — interrupt-driven
+completion via the PLIC lands with the buffer cache in a later M5 stage.
+
 ## Files
 ```
 CMakeLists.txt                   primary build (Clang/LLVM + Ninja)
@@ -123,6 +134,8 @@ src/kalloc.c                     physical 4 KiB page allocator (free list)
 src/vm.c                         Sv39 page tables (walk, mappages, kvminit, copyin)
 src/proc.c                       procs + round-robin scheduler + userinit
 src/syscall.c                    syscall dispatch (sys_write, sys_exit)
+src/virtio.h                     virtio-mmio registers + virtqueue layout
+src/virtio_disk.c                virtio-blk driver (init, block read/write)
 user/initcode.S                  first user program (embedded, runs in U-mode)
 src/memlayout.h                  QEMU virt physical memory map + user VA constants
 src/riscv.h                      S-mode CSR accessors, paging macros, bit defs
@@ -131,6 +144,9 @@ src/printf.c                     tiny freestanding printf
 src/main.c                       kernel_main
 ```
 
-## What's next (M5)
-Filesystem — give the kernel a virtio-blk disk and a small on-disk filesystem,
-then read/write files through syscalls (`open`/`read`/`write`/`close`).
+## What's next (rest of M5)
+The block device is up; the filesystem stack goes on top of it: a buffer cache
+with interrupt-driven completion (PLIC), a write-ahead log for crash safety,
+inodes + directories + a bitmap allocator, per-process file descriptors, and the
+file syscalls (`open`/`read`/`write`/`close`/`dup`/`fstat`) — plus an offline
+`mkfs` to build `fs.img`.

@@ -6,6 +6,7 @@
 #include "riscv.h"
 #include "trap.h"
 #include "uart.h"
+#include "virtio_disk.h"
 #include "vm.h"
 
 /* Prove paging is live: map a fresh page at a non-identity VA, write a
@@ -31,6 +32,31 @@ static void vm_selftest(void)
     vmprint_walk(kernel_pagetable, testva);
 }
 
+/* Prove the disk works: write a byte pattern to a block, read it back into a
+ * cleared buffer, and confirm it round-trips through the virtio-blk device. */
+static void disk_selftest(void)
+{
+    static uint8_t block[BSIZE];
+
+    for (int i = 0; i < BSIZE; i++)
+        block[i] = (uint8_t)(i ^ 0x5a);
+    virtio_disk_rw(1, block, 1); /* write block 1 */
+
+    for (int i = 0; i < BSIZE; i++)
+        block[i] = 0;
+    virtio_disk_rw(1, block, 0); /* read it back */
+
+    int ok = 1;
+    for (int i = 0; i < BSIZE; i++) {
+        if (block[i] != (uint8_t)(i ^ 0x5a)) {
+            ok = 0;
+            break;
+        }
+    }
+    kprintf("M5 disk selftest: wrote+read block 1 (%d bytes) -- %s\n", BSIZE,
+            ok ? "OK" : "MISMATCH");
+}
+
 void kernel_main(void)
 {
     uart_puts("\n");
@@ -41,6 +67,9 @@ void kernel_main(void)
     kvminithart(); /* turn on Sv39 paging */
     kprintf("M2: Sv39 paging enabled.\n");
     vm_selftest();
+
+    virtio_disk_init(); /* bring up the virtio-blk disk */
+    disk_selftest();
 
     trap_init();
     timer_init(); /* the 100 Hz tick now drives preemption */

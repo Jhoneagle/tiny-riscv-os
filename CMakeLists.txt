@@ -15,6 +15,7 @@ add_executable(kernel.elf
     src/vm.c
     src/proc.c
     src/syscall.c
+    src/virtio_disk.c
     src/main.c
 )
 
@@ -36,20 +37,38 @@ set_target_properties(kernel.elf PROPERTIES LINK_DEPENDS ${CMAKE_SOURCE_DIR}/ker
 
 # --- QEMU / inspection targets ---------------------------------------------
 set(QEMU qemu-system-riscv64)
-set(QEMUOPTS -machine virt -bios default -nographic)
+# force-legacy=false selects the modern (version 2) virtio-mmio interface our
+# driver speaks; QEMU otherwise defaults these transports to legacy (version 1).
+set(QEMUOPTS -machine virt -bios default -nographic
+    -global virtio-mmio.force-legacy=false)
+
+# A blank raw disk backing the virtio-blk device. Created once (only if absent),
+# so data written by the kernel persists across runs.
+set(FSIMG ${CMAKE_BINARY_DIR}/fs.img)
+add_custom_command(OUTPUT ${FSIMG}
+    COMMAND qemu-img create -f raw ${FSIMG} 1M
+    COMMENT "Creating blank 1 MiB disk image (fs.img)"
+)
+add_custom_target(fsimg DEPENDS ${FSIMG})
+
+# Attach fs.img as a virtio-mmio block device.
+set(DISKOPTS
+    -drive file=${FSIMG},if=none,format=raw,id=x0
+    -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
+)
 
 # Boot in QEMU. Exit with: Ctrl-A then X.
 add_custom_target(run
-    COMMAND ${QEMU} ${QEMUOPTS} -kernel $<TARGET_FILE:kernel.elf>
-    DEPENDS kernel.elf
+    COMMAND ${QEMU} ${QEMUOPTS} -kernel $<TARGET_FILE:kernel.elf> ${DISKOPTS}
+    DEPENDS kernel.elf ${FSIMG}
     USES_TERMINAL                       # give QEMU the console for -nographic
 )
 
 # Same, but halt at reset and expose a gdb stub on :1234.
 # In another shell: riscv-none-elf-gdb kernel.elf  ->  target remote :1234
 add_custom_target(debug
-    COMMAND ${QEMU} ${QEMUOPTS} -kernel $<TARGET_FILE:kernel.elf> -s -S
-    DEPENDS kernel.elf
+    COMMAND ${QEMU} ${QEMUOPTS} -kernel $<TARGET_FILE:kernel.elf> ${DISKOPTS} -s -S
+    DEPENDS kernel.elf ${FSIMG}
     USES_TERMINAL
 )
 

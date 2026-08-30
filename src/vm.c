@@ -74,6 +74,7 @@ void kvminit(void)
 
     /* Device MMIO the kernel touches. */
     kvmmap(kernel_pagetable, UART0, UART0, PGSIZE, PTE_R | PTE_W);
+    kvmmap(kernel_pagetable, VIRTIO0, VIRTIO0, VIRTIO0_SIZE, PTE_R | PTE_W);
     kvmmap(kernel_pagetable, CLINT, CLINT, CLINT_SIZE, PTE_R | PTE_W);
 
     /* Kernel text: read + execute. */
