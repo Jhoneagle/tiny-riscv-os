@@ -1,51 +1,221 @@
 #include <stdint.h>
 
+#include "fcntl.h"
+#include "file.h"
+#include "fs.h"
+#include "log.h"
 #include "printf.h"
 #include "proc.h"
 #include "syscall.h"
 #include "uart.h"
 #include "vm.h"
 
-/* sys_write(fd, buf, len): write len bytes of a user buffer to the console.
- * Only fd 1 (stdout) and 2 (stderr) are backed. The user pointer is never
- * dereferenced directly — copyin validates and bounces it through a kernel
- * buffer, so a bogus pointer returns -1 instead of faulting the kernel. */
-static uint64_t sys_write(void)
+/* --- argument helpers: pull syscall arguments from the trapframe --- */
+
+static uint64_t arg_raw(int n)
 {
     struct trapframe *tf = current->trapframe;
-    int fd = (int)tf->a0;
-    uint64_t uaddr = tf->a1;
-    uint64_t len = tf->a2;
+    switch (n) {
+    case 0: return tf->a0;
+    case 1: return tf->a1;
+    case 2: return tf->a2;
+    case 3: return tf->a3;
+    case 4: return tf->a4;
+    default: return tf->a5;
+    }
+}
+
+static int arg_int(int n)
+{
+    return (int)arg_raw(n);
+}
+
+/* Fetch the fd in argument n and the open file it names. Returns -1 on a bad
+ * fd, else 0 and sets *pf (and *pfd if non-null). */
+static int arg_fd(int n, int *pfd, struct file **pf)
+{
+    int fd = arg_int(n);
+    if (fd < 0 || fd >= NOFILE)
+        return -1;
+    struct file *f = current->ofile[fd];
+    if (f == 0)
+        return -1;
+    if (pfd)
+        *pfd = fd;
+    *pf = f;
+    return 0;
+}
+
+/* Copy the NUL-terminated string argument n into buf (size max). */
+static int arg_str(int n, char *buf, int max)
+{
+    uint64_t uaddr = arg_raw(n);
+    return copyinstr(kernel_pagetable, buf, uaddr, (uint64_t)max);
+}
+
+/* Install f in the lowest free descriptor of the current process. */
+static int fdalloc(struct file *f)
+{
+    for (int fd = 0; fd < NOFILE; fd++) {
+        if (current->ofile[fd] == 0) {
+            current->ofile[fd] = f;
+            return fd;
+        }
+    }
+    return -1;
+}
+
+/* --- syscalls --- */
+
+/* write(fd, buf, n). fd 1/2 go to the console; any other open fd is a file. */
+static uint64_t sys_write(void)
+{
+    int fd = arg_int(0);
+    uint64_t uaddr = arg_raw(1);
+    int n = arg_int(2);
+
+    if (fd >= 0 && fd < NOFILE && current->ofile[fd] != 0)
+        return (uint64_t)filewrite(current->ofile[fd], uaddr, n);
 
     if (fd != 1 && fd != 2)
         return (uint64_t)-1;
 
+    /* Console: bounce through the kernel so a bad pointer can't fault us. */
     char buf[128];
-    uint64_t written = 0;
-    while (written < len) {
-        uint64_t chunk = len - written;
-        if (chunk > sizeof(buf))
+    int written = 0;
+    while (written < n) {
+        int chunk = n - written;
+        if (chunk > (int)sizeof(buf))
             chunk = sizeof(buf);
-
-        if (copyin(kernel_pagetable, buf, uaddr + written, chunk) < 0) {
+        if (copyin(kernel_pagetable, buf, uaddr + (uint64_t)written,
+                   (uint64_t)chunk) < 0) {
             kprintf("sys_write: rejected bad user pointer %p\n",
                     (void *)(uaddr + written));
             return (uint64_t)-1;
         }
-
-        for (uint64_t i = 0; i < chunk; i++)
+        for (int i = 0; i < chunk; i++)
             uart_putc(buf[i]);
         written += chunk;
     }
-    return written;
+    return (uint64_t)written;
 }
 
-/* sys_exit(code): retire the calling process. usertrap sees the DEAD state and
- * switches to the scheduler, which never reschedules it; other procs run on. */
+static uint64_t sys_read(void)
+{
+    struct file *f;
+    if (arg_fd(0, 0, &f) < 0)
+        return (uint64_t)-1;
+    uint64_t uaddr = arg_raw(1);
+    int n = arg_int(2);
+    return (uint64_t)fileread(f, uaddr, n);
+}
+
+static uint64_t sys_close(void)
+{
+    int fd;
+    struct file *f;
+    if (arg_fd(0, &fd, &f) < 0)
+        return (uint64_t)-1;
+    current->ofile[fd] = 0;
+    fileclose(f);
+    return 0;
+}
+
+/* Create a new file (or directory entry) named by path. Returns the inode
+ * locked, or 0 on failure. Must be called inside a transaction. */
+static struct inode *create(const char *path, int16_t type)
+{
+    char name[DIRSIZ];
+    struct inode *dp = nameiparent(path, name);
+    if (dp == 0)
+        return 0;
+
+    ilock(dp);
+
+    struct inode *ip = dirlookup(dp, name, 0);
+    if (ip != 0) { /* already exists */
+        iunlock(dp);
+        iput(dp);
+        ilock(ip);
+        return ip;
+    }
+
+    ip = ialloc(type);
+    ilock(ip);
+    ip->nlink = 1;
+    iupdate(ip);
+
+    if (dirlink(dp, name, ip->inum) < 0) {
+        iunlock(dp);
+        iput(dp);
+        return 0;
+    }
+
+    iunlock(dp);
+    iput(dp);
+    return ip;
+}
+
+/* open(path, flags). O_CREATE makes the file if absent; the returned fd's file
+ * cursor starts at 0. */
+static uint64_t sys_open(void)
+{
+    char path[128];
+    if (arg_str(0, path, sizeof(path)) < 0)
+        return (uint64_t)-1;
+    int flags = arg_int(1);
+
+    struct inode *ip;
+    begin_op();
+    if (flags & O_CREATE) {
+        ip = create(path, T_FILE);
+        if (ip == 0) {
+            end_op();
+            return (uint64_t)-1;
+        }
+    } else {
+        ip = namei(path);
+        if (ip == 0) {
+            end_op();
+            return (uint64_t)-1;
+        }
+        ilock(ip);
+    }
+
+    struct file *f = filealloc();
+    int fd = f ? fdalloc(f) : -1;
+    if (f == 0 || fd < 0) {
+        if (f)
+            fileclose(f);
+        iunlock(ip);
+        iput(ip);
+        end_op();
+        return (uint64_t)-1;
+    }
+
+    f->type = FD_INODE;
+    f->ip = ip;
+    f->off = 0;
+    f->readable = !(flags & O_WRONLY);
+    f->writable = (flags & O_WRONLY) || (flags & O_RDWR);
+
+    iunlock(ip); /* keep the ref; the file holds it now */
+    end_op();
+    return (uint64_t)fd;
+}
+
+/* exit(code): close the process's open files, then retire it. */
 static uint64_t sys_exit(void)
 {
-    int code = (int)current->trapframe->a0;
-    kprintf("initcode: exit(%d)\n", code);
+    int code = (int)arg_raw(0);
+    kprintf("fstest: exit(%d)\n", code);
+
+    for (int fd = 0; fd < NOFILE; fd++) {
+        if (current->ofile[fd]) {
+            fileclose(current->ofile[fd]);
+            current->ofile[fd] = 0;
+        }
+    }
     current->state = DEAD;
     return 0;
 }
@@ -59,6 +229,15 @@ void syscall(void)
     switch (num) {
     case SYS_write:
         tf->a0 = sys_write();
+        break;
+    case SYS_read:
+        tf->a0 = sys_read();
+        break;
+    case SYS_open:
+        tf->a0 = sys_open();
+        break;
+    case SYS_close:
+        tf->a0 = sys_close();
         break;
     case SYS_exit:
         tf->a0 = sys_exit();

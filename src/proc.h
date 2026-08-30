@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 
+#include "file.h"
 #include "vm.h"
 
 /* Callee-saved registers a thread must preserve across swtch. The field order
@@ -64,12 +65,13 @@ struct proc {
     const char *name;
     void (*fn)(void);            /* kernel-thread entry (0 for a user process) */
     struct trapframe *trapframe; /* user register save area (0 for a kernel thread) */
+    struct file *ofile[NOFILE];  /* open files, indexed by file descriptor */
 };
 
 extern struct proc *current; /* the proc running now (0 in the scheduler) */
 
 struct proc *thread_create(void (*fn)(void), const char *name);
-void userinit(void);  /* create the first user process from embedded initcode */
+struct proc *userinit(void); /* create the first user process; returns it (0 on fail) */
 void scheduler(void); /* round-robin; idles with interrupts on, never returns */
 void yield(void);     /* give up the CPU (cooperative or from the timer) */
 

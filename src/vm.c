@@ -136,6 +136,69 @@ int copyin(pagetable_t pt, char *dst, uint64_t srcva, uint64_t len)
     return 0;
 }
 
+/* Copy len bytes from a kernel buffer out to a user VA, validating each page
+ * (must be mapped user-writable). Returns -1 on a bad destination. */
+int copyout(pagetable_t pt, uint64_t dstva, char *src, uint64_t len)
+{
+    while (len > 0) {
+        uint64_t va0 = PGROUNDDOWN(dstva);
+        if (va0 >= MAXVA)
+            return -1;
+        pte_t *pte = walk(pt, va0, 0);
+        if (pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0 ||
+            (*pte & PTE_W) == 0)
+            return -1;
+
+        uint64_t pa0 = PTE2PA(*pte);
+        uint64_t off = dstva - va0;
+        uint64_t n = PGSIZE - off;
+        if (n > len)
+            n = len;
+
+        char *dst = (char *)(pa0 + off);
+        for (uint64_t i = 0; i < n; i++)
+            dst[i] = src[i];
+
+        len -= n;
+        src += n;
+        dstva = va0 + PGSIZE;
+    }
+    return 0;
+}
+
+/* Copy a NUL-terminated string in from a user VA into dst (at most max bytes,
+ * including the terminator). Returns 0 on success, -1 on a bad address or if no
+ * terminator is found within max. */
+int copyinstr(pagetable_t pt, char *dst, uint64_t srcva, uint64_t max)
+{
+    while (max > 0) {
+        uint64_t va0 = PGROUNDDOWN(srcva);
+        uint64_t pa0 = walkaddr(pt, va0);
+        if (pa0 == 0)
+            return -1;
+
+        uint64_t off = srcva - va0;
+        uint64_t n = PGSIZE - off;
+        if (n > max)
+            n = max;
+
+        const char *p = (const char *)(pa0 + off);
+        while (n > 0) {
+            if (*p == 0) {
+                *dst = 0;
+                return 0;
+            }
+            *dst = *p;
+            dst++;
+            p++;
+            n--;
+            max--;
+        }
+        srcva = va0 + PGSIZE;
+    }
+    return -1; /* ran out of room before the terminator */
+}
+
 void vmprint_walk(pagetable_t pt, uint64_t va)
 {
     kprintf("walk va %p:\n", (void *)va);

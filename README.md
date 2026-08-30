@@ -2,11 +2,11 @@
 
 A minimal kernel written from scratch in C for the QEMU `virt` RISC-V machine.
 
-**Status:** M5 (in progress) — filesystem. So far: a virtio-blk driver with
-interrupt-driven block I/O (PLIC + `sleep`/`wakeup`), a buffer cache, a
-write-ahead log for crash-safe writes, and an inode layer (superblock, block
-bitmap, direct/indirect block maps, `readi`/`writei`) over the log. M4 (user
-processes: `ecall` → `sys_write`/`sys_exit`) is complete.
+**Status:** M5 — filesystem: complete. A U-mode C program opens a file by name,
+writes, closes, reopens, and reads the same bytes back through `open`/`read`/
+`write`/`close` syscalls, over a virtio-blk driver, buffer cache, write-ahead
+log, inode layer, and directories/pathnames — and the data persists across
+reboots.
 
 ## Prerequisites (native Windows — no VM)
 
@@ -39,8 +39,8 @@ cmake -S . -B build -G Ninja -DCMAKE_TOOLCHAIN_FILE=cmake/riscv-clang-toolchain.
 cmake --build build                    # produces build/kernel.elf
 cmake --build build --target run       # boots it under OpenSBI in QEMU
 ```
-Expected output (paging self-test, then a user process and a disk-I/O thread
-run concurrently):
+Expected output (paging self-test, filesystem mount, then the user program's
+file round-trip):
 ```
 tiny-riscv-os: hello from S-mode!
 M2: Sv39 paging enabled.
@@ -49,32 +49,27 @@ walk va 0x40000000:
   L2 idx 1 pte ... -> pa ...
   L1 idx 0 pte ... -> pa ...
   L0 idx 0 pte ... -> pa ...
-hello from U-mode via sys_write!
-sys_write: rejected bad user pointer 0x40000000
-initcode: exit(0)
 fs: blank disk -- formatting
 fs: size=1024 nblocks=977 ninodes=200 inodestart=33 bmapstart=46
-fs: inode 1 write+read 13 blocks (size=13312) -- OK
+fstest: file round-trip OK
+fstest: exit(0)
 ```
 The `run`/`debug` targets attach a 1 MiB raw disk (`build/fs.img`, created once
 by the `fsimg` step) as a virtio-mmio block device, forced to the modern
 (version 2) interface with `-global virtio-mmio.force-legacy=false`. The kernel
-formats a blank disk on first boot, so that `fs: … formatting` line appears only
-once; later boots skip it and hand out the next free inode (inode 2, 3, …),
-which is itself proof the filesystem persists. To start over, delete
-`build/fs.img` and let the `fsimg` step recreate it blank.
+formats a blank disk on first boot, so the `fs: … formatting` line appears only
+once; on later boots the file is already there and still reads back correctly —
+proof the filesystem persists. To start over, delete `build/fs.img` and let the
+`fsimg` step recreate it blank.
 
-Two things run under the scheduler: the U-mode `initcode` process and a kernel
-`fs_test` thread. `initcode` makes three syscalls — a `sys_write` that prints
-the greeting, a second `sys_write` with a deliberately unmapped pointer (the
-kernel validates it in `copyin` and returns −1 instead of faulting), and
-`sys_exit`, which retires the process. `fs_test` mounts the filesystem, allocates
-a file inode, writes 13 blocks through `writei` (past the 12 direct blocks, so
-the indirect block is exercised) each as its own log transaction, then reads them
-back and verifies. Its disk I/O **sleeps** until the disk's PLIC interrupt wakes
-it — so the greeting (printed while `fs_test` is asleep) appears before the fs
-lines. `fs_test` powers the machine off when done, so QEMU exits on its own. (If
-you need to quit a hung run, use **Ctrl-A** then **X**.)
+A kernel `init` thread mounts the filesystem, then launches the U-mode program
+`fstest` (`user/fstest.c`, compiled to its own RISC-V ELF, flattened, and
+embedded in the kernel image). `fstest` runs entirely in user mode and makes
+real syscalls: `open("/hello.txt", O_CREATE|O_RDWR)`, `write`, `close`, then
+`open(..., O_RDONLY)`, `read`, `close`, and compares — printing the result via
+`write` to the console and ending with `exit`. When it exits, `init` powers the
+machine off, so QEMU exits on its own. (If you need to quit a hung run, use
+**Ctrl-A** then **X**.)
 
 > Clang is inherently a cross-compiler — the RISC-V target is selected by
 > `cmake/riscv-clang-toolchain.cmake` (triple `riscv64-unknown-elf`), so no
@@ -121,16 +116,17 @@ lldb build/kernel.elf
    off during a switch so a tick can't corrupt it, but idles with interrupts on
    (via `wfi`) when nothing is runnable, so a device interrupt can wake a
    sleeping proc.
-8. `userinit` (`src/proc.c`) creates the first **user process** from the
-   `initcode` blob embedded by `user/initcode.S`, mapping it into the low
+8. A kernel `init` thread mounts the filesystem, then `userinit` (`src/proc.c`)
+   creates the first **user process** from the embedded user program
+   (`user/fstest.c`, bracketed by `user/uprog.S`), copying it into the low
    (`PTE_U`) part of the page table. The scheduler enters it via `usertrapret`,
    which `sret`s to U-mode. A syscall (`ecall`) or timer trap from user lands in
-   `uservec` (`src/trap.S`) → `usertrap` (`src/trap.c`); `syscall` (`src/syscall.c`)
-   dispatches `sys_write`/`sys_exit`. To keep M4 small there is no trampoline:
-   the kernel stays mapped (non-`U`) in the same table the user runs on, so the
-   trap path needs no `satp` switch. `sys_write` copies the user buffer in via
-   `copyin`, which validates every user pointer (rejecting anything not mapped
-   `PTE_U`) rather than trusting it.
+   `uservec` (`src/trap.S`) → `usertrap` (`src/trap.c`); `syscall`
+   (`src/syscall.c`) dispatches it. There is no trampoline: the kernel stays
+   mapped (non-`U`) in the same table the user runs on, so the trap path needs no
+   `satp` switch. User pointers are never trusted — `copyin`/`copyout`/
+   `copyinstr` (`src/vm.c`) translate and validate them (rejecting anything not
+   mapped `PTE_U`) and bounce the bytes through the kernel.
 
 The disk is interrupt-driven. `virtio_disk_init` (`src/virtio_disk.c`) scans the
 eight virtio-mmio slots for the block device and configures its split-virtqueue
@@ -169,6 +165,22 @@ direct addresses plus one single-indirect block; `ialloc`/`iget`/`ilock`/
 `readi`/`writei` copy bytes to/from a file, allocating blocks on demand. Every
 disk-modifying call runs inside a log transaction, so it is crash-safe.
 
+Directories are just files of `struct dirent { inum, name }`: `dirlookup` scans a
+directory for a name, `dirlink` adds one (the formatter seeds the root directory
+with `.`/`..`). `namei` resolves an absolute path by walking components from the
+root, `dirlookup`-ing each. So a file can be created, linked into the root by
+name, and later reopened with `namei("/name")`.
+
+The top layer turns all this into **file descriptors and syscalls**. A
+`struct file` (`src/file.c`) is a reference to an inode plus a cursor and access
+mode; each process has an `ofile[]` table indexed by fd. `open` (with `O_CREATE`)
+resolves or creates the inode, allocates a file and the lowest free fd; `read`/
+`write` move bytes via `fileread`/`filewrite` (which `copyout`/`copyin` between
+the user buffer and the disk, one block per log transaction); `close` drops the
+reference. The user program (`user/fstest.c`) is a freestanding RISC-V binary
+with `ecall` stubs (`user/usys.S`), linked at `USER_TEXT` (`user/user.ld`),
+flattened to a raw binary, and embedded in the kernel via `user/uprog.S`.
+
 ## Files
 ```
 CMakeLists.txt                   primary build (Clang/LLVM + Ninja)
@@ -180,16 +192,21 @@ src/trap.c                       trap handlers (timer, external, user), timer se
 src/swtch.S                      thread context switch (callee-saved registers)
 src/sbi.c                        SBI ecall wrappers (set_timer, shutdown)
 src/kalloc.c                     physical 4 KiB page allocator (free list)
-src/vm.c                         Sv39 page tables (walk, mappages, kvminit, copyin)
+src/vm.c                         Sv39 page tables (walk, mappages, copyin/out/instr)
 src/proc.c                       procs + scheduler + userinit + sleep/wakeup
-src/syscall.c                    syscall dispatch (sys_write, sys_exit)
+src/syscall.c                    syscall dispatch (open/read/write/close/exit)
+src/file.c                       open-file objects (filealloc/read/write/close)
 src/plic.c                       PLIC driver (device IRQ routing, claim/complete)
 src/virtio.h                     virtio-mmio registers + virtqueue layout
 src/virtio_disk.c                virtio-blk driver (init, block rw, completion intr)
 src/bio.c                        buffer cache (bread/bwrite/brelse over the disk)
 src/log.c                        write-ahead log (begin_op/end_op, commit, recovery)
-src/fs.c                         inode layer (superblock, bitmap, bmap, readi/writei)
-user/initcode.S                  first user program (embedded, runs in U-mode)
+src/fs.c                         inode layer + directories + pathname lookup (namei)
+src/fcntl.h                      open() flags (shared with user programs)
+user/fstest.c                    user program: file open/write/close/read round-trip
+user/usys.S                      user syscall stubs + _start
+user/uprog.S                     embeds the compiled user binary into the kernel
+user/user.ld                     user linker script (base USER_TEXT)
 src/memlayout.h                  QEMU virt physical memory map + user VA constants
 src/riscv.h                      S-mode CSR accessors, paging macros, bit defs
 src/uart.c                       polled 16550 UART console
@@ -197,8 +214,9 @@ src/printf.c                     tiny freestanding printf
 src/main.c                       kernel_main
 ```
 
-## What's next (rest of M5)
-Inodes and block allocation are in place. Remaining: directories and pathname
-resolution (`dirlookup`/`dirlink`/`namei`), per-process file descriptors, and the
-file syscalls (`open`/`read`/`write`/`close`/`dup`/`fstat`) so a user program can
-open a file by name, write, close, reopen, and read it back.
+## What's next (M6)
+Multi-hart / SMP — bring up secondary cores with the SBI HSM extension, give each
+its own stack and per-hart state, and make the kernel safe under true concurrency:
+real spinlocks (`amoswap`/`lr`/`sc`) over every shared structure (the interrupts-
+off critical sections and per-object sleeplocks used so far are single-hart
+stand-ins), interrupt-disable nesting, and inter-processor interrupts.

@@ -96,10 +96,34 @@ static void fsformat(void)
         brelse(bp);
     }
 
-    /* Bitmap: mark the metadata blocks [0, datastart) as used, rest free. */
+    /* Root directory: inode ROOTINO of type T_DIR, whose single data block
+     * (the first data block) holds the "." and ".." entries pointing at itself. */
+    uint32_t rootdata = datastart;
+
+    bp = bread(inodestart); /* inode ROOTINO lives in the first inode block */
+    struct dinode *rdip = (struct dinode *)bp->data + ROOTINO % IPB;
+    rdip->type = T_DIR;
+    rdip->nlink = 1;
+    rdip->size = 2 * sizeof(struct dirent);
+    rdip->addrs[0] = rootdata;
+    bwrite(bp);
+    brelse(bp);
+
+    bp = bread(rootdata);
+    mem_zero(bp->data, BSIZE);
+    struct dirent *de = (struct dirent *)bp->data;
+    de[0].inum = ROOTINO;
+    de[0].name[0] = '.';
+    de[1].inum = ROOTINO;
+    de[1].name[0] = '.';
+    de[1].name[1] = '.';
+    bwrite(bp);
+    brelse(bp);
+
+    /* Bitmap: mark the metadata blocks and the root's data block used. */
     bp = bread(bmapstart);
     mem_zero(bp->data, BSIZE);
-    for (uint32_t b = 0; b < datastart; b++)
+    for (uint32_t b = 0; b <= rootdata; b++)
         bp->data[b / 8] |= (uint8_t)(1 << (b % 8));
     bwrite(bp);
     brelse(bp);
@@ -337,4 +361,153 @@ int writei(struct inode *ip, uint8_t *src, uint32_t off, uint32_t n)
         ip->size = off;
     iupdate(ip); /* size and any newly allocated addrs */
     return (int)n;
+}
+
+/* --- directories and pathnames --- */
+
+/* Compare two directory-entry names (bounded by DIRSIZ). 0 == equal. */
+static int namecmp(const char *a, const char *b)
+{
+    for (int i = 0; i < DIRSIZ; i++) {
+        if (a[i] != b[i])
+            return 1;
+        if (a[i] == 0)
+            return 0;
+    }
+    return 0;
+}
+
+/* Copy a name into a DIRSIZ field, zero-padding the remainder. */
+static void namecopy(char *dst, const char *name)
+{
+    int i = 0;
+    for (; i < DIRSIZ && name[i]; i++)
+        dst[i] = name[i];
+    for (; i < DIRSIZ; i++)
+        dst[i] = 0;
+}
+
+/* Look up `name` in directory dp (which must be locked). Returns the inode (ref
+ * bumped, unlocked), and its byte offset via poff if non-null; 0 if absent. */
+struct inode *dirlookup(struct inode *dp, const char *name, uint32_t *poff)
+{
+    if (dp->type != T_DIR)
+        panic("dirlookup: not a directory");
+
+    struct dirent de;
+    for (uint32_t off = 0; off < dp->size; off += sizeof(de)) {
+        if (readi(dp, (uint8_t *)&de, off, sizeof(de)) != (int)sizeof(de))
+            panic("dirlookup: readi");
+        if (de.inum == 0)
+            continue;
+        if (namecmp(name, de.name) == 0) {
+            if (poff)
+                *poff = off;
+            return iget(de.inum);
+        }
+    }
+    return 0;
+}
+
+/* Add an entry (name -> inum) to directory dp (locked). Returns -1 if the name
+ * already exists. Must run inside a log transaction. */
+int dirlink(struct inode *dp, const char *name, uint32_t inum)
+{
+    struct inode *ip = dirlookup(dp, name, 0);
+    if (ip != 0) {
+        iput(ip);
+        return -1;
+    }
+
+    /* Find an empty slot, or append past the end. */
+    struct dirent de;
+    uint32_t off;
+    for (off = 0; off < dp->size; off += sizeof(de)) {
+        if (readi(dp, (uint8_t *)&de, off, sizeof(de)) != (int)sizeof(de))
+            panic("dirlink: readi");
+        if (de.inum == 0)
+            break;
+    }
+    namecopy(de.name, name);
+    de.inum = (uint16_t)inum;
+    if (writei(dp, (uint8_t *)&de, off, sizeof(de)) != (int)sizeof(de))
+        panic("dirlink: writei");
+    return 0;
+}
+
+/* Copy the next path element into name, returning the rest of the path (or 0
+ * when there are no more elements). "/a//b" -> "a", "b". */
+static const char *skipelem(const char *path, char *name)
+{
+    while (*path == '/')
+        path++;
+    if (*path == 0)
+        return 0;
+
+    const char *s = path;
+    while (*path != '/' && *path != 0)
+        path++;
+
+    int len = (int)(path - s);
+    if (len >= DIRSIZ)
+        len = DIRSIZ;
+    for (int i = 0; i < len; i++)
+        name[i] = s[i];
+    if (len < DIRSIZ)
+        name[len] = 0;
+
+    while (*path == '/')
+        path++;
+    return path;
+}
+
+/* Resolve an absolute path. If parent is set, stop at the second-to-last element
+ * and return that directory (with the final element copied into name). Returns
+ * the inode unlocked with a reference held, or 0 on failure. */
+static struct inode *namex(const char *path, int parent, char *name)
+{
+    if (*path != '/')
+        return 0; /* only absolute paths for now (no current directory yet) */
+
+    struct inode *ip = iget(ROOTINO);
+    struct inode *next;
+
+    while ((path = skipelem(path, name)) != 0) {
+        ilock(ip);
+        if (ip->type != T_DIR) {
+            iunlock(ip);
+            iput(ip);
+            return 0;
+        }
+        if (parent && *path == 0) { /* stop one level up */
+            iunlock(ip);
+            return ip;
+        }
+        next = dirlookup(ip, name, 0);
+        if (next == 0) {
+            iunlock(ip);
+            iput(ip);
+            return 0;
+        }
+        iunlock(ip);
+        iput(ip);
+        ip = next;
+    }
+
+    if (parent) {
+        iput(ip);
+        return 0;
+    }
+    return ip;
+}
+
+struct inode *namei(const char *path)
+{
+    char name[DIRSIZ];
+    return namex(path, 0, name);
+}
+
+struct inode *nameiparent(const char *path, char *name)
+{
+    return namex(path, 1, name);
 }

@@ -84,4 +84,10 @@ void iupdate(struct inode *ip);     /* write the in-memory inode back to disk */
 int readi(struct inode *ip, uint8_t *dst, uint32_t off, uint32_t n);
 int writei(struct inode *ip, uint8_t *src, uint32_t off, uint32_t n);
 
+/* Directories and pathnames. */
+struct inode *dirlookup(struct inode *dp, const char *name, uint32_t *poff);
+int dirlink(struct inode *dp, const char *name, uint32_t inum);
+struct inode *namei(const char *path);            /* resolve an absolute path */
+struct inode *nameiparent(const char *path, char *name); /* its parent dir */
+
 #endif /* FS_H */

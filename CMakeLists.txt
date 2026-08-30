@@ -1,12 +1,51 @@
 cmake_minimum_required(VERSION 3.20)
 project(tiny-riscv-os LANGUAGES C ASM)
 
+# Flags shared by the kernel and user programs (both freestanding RISC-V).
+set(RISCV_FLAGS
+    -Wall -Wextra
+    -ffreestanding -nostdlib -fno-common -fno-stack-protector
+    -mcmodel=medany -O2 -g
+    -march=rv64gc -mabi=lp64d
+)
+
+# --- User program -----------------------------------------------------------
+# A freestanding U-mode program, linked at USER_TEXT and flattened to a raw
+# binary that the kernel embeds and copies into the user address space.
+add_executable(fstest.elf
+    user/usys.S
+    user/fstest.c
+)
+target_include_directories(fstest.elf PRIVATE src user)
+target_compile_options(fstest.elf PRIVATE ${RISCV_FLAGS})
+target_link_options(fstest.elf PRIVATE
+    -nostdlib -ffreestanding -fuse-ld=lld
+    -T ${CMAKE_SOURCE_DIR}/user/user.ld
+)
+set_target_properties(fstest.elf PROPERTIES LINK_DEPENDS ${CMAKE_SOURCE_DIR}/user/user.ld)
+
+find_program(LLVM_OBJCOPY NAMES llvm-objcopy objcopy REQUIRED)
+set(FSTEST_BIN ${CMAKE_BINARY_DIR}/fstest.bin)
+add_custom_command(OUTPUT ${FSTEST_BIN}
+    COMMAND ${LLVM_OBJCOPY} -O binary $<TARGET_FILE:fstest.elf> ${FSTEST_BIN}
+    DEPENDS fstest.elf
+    COMMENT "Flattening user program -> fstest.bin"
+)
+add_custom_target(fstest_bin DEPENDS ${FSTEST_BIN})
+
+# uprog.S .incbin's fstest.bin; give it the build dir on the include path and
+# make it rebuild when the binary changes.
+set_source_files_properties(user/uprog.S PROPERTIES
+    OBJECT_DEPENDS ${FSTEST_BIN}
+    COMPILE_OPTIONS "-I${CMAKE_BINARY_DIR}"
+)
+
 # --- Kernel image -----------------------------------------------------------
 add_executable(kernel.elf
     src/entry.S
     src/trap.S
     src/swtch.S
-    user/initcode.S
+    user/uprog.S
     src/uart.c
     src/printf.c
     src/sbi.c
@@ -15,6 +54,7 @@ add_executable(kernel.elf
     src/vm.c
     src/proc.c
     src/syscall.c
+    src/file.c
     src/plic.c
     src/virtio_disk.c
     src/bio.c
@@ -22,15 +62,11 @@ add_executable(kernel.elf
     src/fs.c
     src/main.c
 )
+add_dependencies(kernel.elf fstest_bin)
 
 target_include_directories(kernel.elf PRIVATE src)
 
-target_compile_options(kernel.elf PRIVATE
-    -Wall -Wextra
-    -ffreestanding -nostdlib -fno-common -fno-stack-protector
-    -mcmodel=medany -O2 -g
-    -march=rv64gc -mabi=lp64d
-)
+target_compile_options(kernel.elf PRIVATE ${RISCV_FLAGS})
 
 # Link with lld and our linker script; relink if the script changes.
 target_link_options(kernel.elf PRIVATE

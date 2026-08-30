@@ -56,11 +56,11 @@ struct proc *thread_create(void (*fn)(void), const char *name)
     return 0;
 }
 
-/* Create the first user process from the embedded initcode blob. It is a
+/* Create the first user process from the embedded user program. It is a
  * schedulable proc like any kernel thread, except it has a trapframe and, on
  * first schedule, enters usertrapret (which drops it into U-mode) rather than a
  * C function body. */
-void userinit(void)
+struct proc *userinit(void)
 {
     struct proc *p = 0;
     for (int i = 0; i < NTHREAD; i++) {
@@ -71,24 +71,36 @@ void userinit(void)
         }
     }
     if (p == 0)
-        return;
+        return 0;
 
     p->stack = kalloc();     /* kernel stack for its trap handling */
     p->trapframe = kalloc(); /* saved user registers */
-    void *code = kalloc();   /* one page: user text + its message string */
     void *ustack = kalloc(); /* one page: user stack */
-    if (p->stack == 0 || p->trapframe == 0 || code == 0 || ustack == 0)
-        return; /* out of memory: leave the slot UNUSED */
+    if (p->stack == 0 || p->trapframe == 0 || ustack == 0)
+        return 0; /* out of memory: leave the slot UNUSED */
 
-    /* Copy the embedded program in and map it user-accessible. initcode is a
-     * few dozen bytes, well under a page. It is position-independent (medany
-     * PC-relative), so it runs correctly at USER_TEXT. */
+    for (int i = 0; i < NOFILE; i++)
+        p->ofile[i] = 0;
+
+    /* Copy the embedded program into as many pages as it needs and map them
+     * user-accessible at USER_TEXT. The program is position-independent (medany
+     * PC-relative) and linked at USER_TEXT, so it runs correctly there. */
     uint64_t n = (uint64_t)(user_end - user_start);
-    for (uint64_t i = 0; i < n; i++)
-        ((char *)code)[i] = user_start[i];
+    uint64_t npages = (n + PGSIZE - 1) / PGSIZE;
+    if (npages == 0)
+        npages = 1;
+    for (uint64_t pg = 0; pg < npages; pg++) {
+        char *code = kalloc();
+        if (code == 0)
+            return 0;
+        for (uint64_t i = 0; i < PGSIZE; i++) {
+            uint64_t src = pg * PGSIZE + i;
+            code[i] = (src < n) ? user_start[src] : 0;
+        }
+        mappages(kernel_pagetable, USER_TEXT + pg * PGSIZE, PGSIZE,
+                 (uint64_t)code, PTE_R | PTE_W | PTE_X | PTE_U);
+    }
 
-    mappages(kernel_pagetable, USER_TEXT, PGSIZE, (uint64_t)code,
-             PTE_R | PTE_X | PTE_U);
     mappages(kernel_pagetable, USER_STACK, PGSIZE, (uint64_t)ustack,
              PTE_R | PTE_W | PTE_U);
 
@@ -96,10 +108,11 @@ void userinit(void)
     p->trapframe->sp = USER_STACK + PGSIZE; /* user stack grows down */
 
     p->fn = 0;
-    p->name = "initcode";
+    p->name = "fstest";
     p->context.ra = (uint64_t)usertrapret; /* scheduler drops it into user here */
     p->context.sp = (uint64_t)p->stack + PGSIZE;
     p->state = RUNNABLE;
+    return p;
 }
 
 /* Round-robin over the thread table. Each swtch runs a proc until it yields
